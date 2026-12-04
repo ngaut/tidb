@@ -231,6 +231,8 @@ tidb-planner-util = { path = "../tidb-planner-util" }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-session = { path = ".", features = ["testkit"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
+tidb-ddl-label = { path = "../tidb-ddl-label" }
+tidb-ddl-pdjournal = { path = "../tidb-ddl-pdjournal" }
 tidb-go-rand = { path = "../tidb-go-rand" }
 tidb-ingestor-globalsort = { path = "../tidb-ingestor-globalsort" }
 tidb-placement = { path = "../tidb-placement" }

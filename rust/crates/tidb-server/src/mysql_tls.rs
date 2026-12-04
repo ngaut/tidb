@@ -876,7 +876,7 @@ mod tiflash_cluster_http_tests {
             )
             .unwrap();
         // Go `initTiFlashReplicaManager` over the store's PD HTTP client.
-        tidb_domain_infosync::tiflash_manager::init_tiflash_replica_manager(Some(Arc::new(
+        tidb_domain_infosync::info_syncer::init_tiflash_replica_manager(Some(Arc::new(
             tidb_domain_infosync::tiflash_manager::TiFlashReplicaManagerCtx::new(&pd_http_client, &security),
         )));
         let manager = TiFlashReplicaManager::new(catalog, Arc::new(Owner));

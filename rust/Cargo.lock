@@ -5601,6 +5601,7 @@ dependencies = [
  "tidb-ddl-label",
  "tidb-ddl-logutil",
  "tidb-ddl-notifier",
+ "tidb-ddl-pdjournal",
  "tidb-ddl-resourcegroup",
  "tidb-ddl-serverstate",
  "tidb-ddl-session",
@@ -5891,6 +5892,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidb-ddl-pdjournal"
+version = "0.0.0"
+dependencies = [
+ "hex",
+ "prost 0.14.4",
+ "serde",
+ "serde_json",
+ "tidb-ddl-label",
+ "tidb-domain-infosync",
+ "tidb-gocontext",
+ "tidb-jemalloc",
+ "tidb-kv",
+ "tidb-log",
+ "tidb-logutil",
+ "tidb-meta",
+ "tidb-owner",
+ "tidb-placement",
+ "tidb-proto",
+ "tidb-structure",
+ "tidb-tablecodec",
+]
+
+[[package]]
 name = "tidb-ddl-resourcegroup"
 version = "0.0.0"
 dependencies = [
@@ -6070,6 +6094,7 @@ dependencies = [
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-jemalloc",
+ "tidb-keyspace",
  "tidb-kv",
  "tidb-log",
  "tidb-logutil",
@@ -6139,6 +6164,7 @@ dependencies = [
  "tidb-domain",
  "tidb-domain-crossks",
  "tidb-domain-globalconfigsync",
+ "tidb-domain-infosync",
  "tidb-domain-serverinfo",
  "tidb-domain-sqlsvrapi",
  "tidb-driver-error",
@@ -6258,6 +6284,7 @@ dependencies = [
 name = "tidb-domain-infosync"
 version = "0.0.0"
 dependencies = [
+ "hex",
  "serde_json",
  "tidb-ast",
  "tidb-codec",
@@ -6928,6 +6955,7 @@ dependencies = [
  "tidb-ddl-build",
  "tidb-ddl-jobsubmit",
  "tidb-ddl-label",
+ "tidb-ddl-pdjournal",
  "tidb-ddl-session",
  "tidb-deadlockhistory",
  "tidb-disk",
@@ -7778,18 +7806,22 @@ dependencies = [
  "tidb-dbterror",
  "tidb-ddl",
  "tidb-ddl-label",
+ "tidb-ddl-pdjournal",
  "tidb-ddl-util",
  "tidb-domain-core",
  "tidb-domain-infosync",
  "tidb-extworkload",
  "tidb-failpoint",
  "tidb-go-time-layout",
+ "tidb-gocontext",
  "tidb-infoschema",
  "tidb-intest",
  "tidb-jemalloc",
+ "tidb-keyspace",
  "tidb-kv",
  "tidb-log",
  "tidb-logutil",
+ "tidb-meta",
  "tidb-metrics",
  "tidb-model",
  "tidb-monotime",
@@ -10451,7 +10483,9 @@ dependencies = [
  "tidb-ddl-build",
  "tidb-ddl-ingest",
  "tidb-ddl-jobsubmit",
+ "tidb-ddl-label",
  "tidb-ddl-notifier",
+ "tidb-ddl-pdjournal",
  "tidb-ddl-resourcegroup",
  "tidb-ddl-serverstate",
  "tidb-ddl-session",
@@ -11507,6 +11541,7 @@ dependencies = [
  "tidb-goruntime",
  "tidb-hack",
  "tidb-jemalloc",
+ "tidb-keyspace",
  "tidb-kv",
  "tidb-logutil",
  "tidb-meta",

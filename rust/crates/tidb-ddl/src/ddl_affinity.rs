@@ -156,11 +156,16 @@ pub fn delete_table_affinity_groups_with_timeout(
     delete_table_affinity_groups(table, partition_defs)
 }
 
-/// Go `deleteTableAffinityGroups`.
+/// Go `deleteTableAffinityGroups`. A multi-keyspace node deletes none: the
+/// groups are named by bare table IDs, which another tenant on this node may
+/// also use (multi-keyspace design §10 phase 2).
 fn delete_table_affinity_groups(
     table: &TableInfo,
     partition_defs: Option<&[PartitionDefinition]>,
 ) -> Result<(), String> {
+    if tidb_keyspace::is_multi_keyspace_mode() {
+        return Ok(());
+    }
     let groups = build_affinity_group_definitions(table, partition_defs)?;
     tidb_domain_affinity::delete_groups_with_retry(&collect_affinity_group_ids(&groups))
         .map_err(|error| error.to_string())
@@ -193,7 +198,8 @@ pub fn collect_table_affinity_group_ids(
 pub fn batch_delete_table_affinity_groups(
     group_ids: &std::collections::BTreeSet<String>,
 ) -> Result<(), String> {
-    if group_ids.is_empty() {
+    // As `delete_table_affinity_groups`, none on a multi-keyspace node.
+    if group_ids.is_empty() || tidb_keyspace::is_multi_keyspace_mode() {
         return Ok(());
     }
     let ids: Vec<String> = group_ids.iter().cloned().collect();

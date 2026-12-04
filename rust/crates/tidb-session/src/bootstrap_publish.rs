@@ -164,8 +164,18 @@ fn publish<S: StoreClient>(
     // The DML commit starts after all DDL jobs have completed.
     let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0;
     let resource_group_update = write.resource_group_update.clone();
+    // The default group's PD journal record and the keyspace's cutover commit
+    // with the bootstrap's catalog, before the resource manager write that
+    // `resource_group_update` replays (multi-keyspace design §6.2).
+    let mut mutations = write.mutations;
+    if let Some(group) = resource_group_update.desired() {
+        mutations.extend(tidb_ddl::real_tikv_ddl::bootstrap_journal(
+            &mut TransactionMetaSnapshot::new(&mut transaction, timeout),
+            group,
+        )?);
+    }
     // Go `ToSQLError` of the commit's error, as `bootstrap(s)` reports it.
-    transaction.stage_mutations(write.mutations).map_err(|error| error.to_string())?;
+    transaction.stage_mutations(mutations).map_err(|error| error.to_string())?;
     let commit_ts = transaction
         .commit(&call)
         .map_err(|error| tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error).message)?;
