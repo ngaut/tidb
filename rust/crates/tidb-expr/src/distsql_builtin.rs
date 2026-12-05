@@ -28,7 +28,7 @@ pub fn pb_type_to_field_type(tp: &tipb::FieldType) -> FieldType {
         field_type.set_charset_name(tp.charset());
     }
     if tp.collate() != 0 {
-        let name = tidb_datatype::proto_to_collation(tp.collate());
+        let name = tidb_datatype::proto_to_collation_name(tp.collate());
         if !name.is_empty() {
             field_type.set_collation_name(name);
         }

@@ -1239,8 +1239,8 @@ fn explain_columnar_indexes(
             if normalized {
                 buffer.push_str("[?]");
             } else {
-                match tidb_datatype::deserialize_vector_float32(ann.ref_vec_f32()) {
-                    Ok((vector, _)) => buffer.push_str(&vector.truncated_string()),
+                match tidb_datatype::VectorFloat32Ref::from_encoded(ann.ref_vec_f32()) {
+                    Ok(vector) => buffer.push_str(&vector.truncated_string()),
                     Err(_) => buffer.push_str("[?]"),
                 }
             }

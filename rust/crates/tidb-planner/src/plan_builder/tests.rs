@@ -1961,3 +1961,31 @@ fn test_projection_name_index() {
         }
     }
 }
+
+#[test]
+fn field_name_scan_and_index_preserve_folded_qualifiers_and_ambiguity() {
+    let name = FieldName::new(FieldNameMetadata {
+        database: IdentifierMetadata::new("Σ"),
+        table: IdentifierMetadata::new("İ"),
+        column: IdentifierMetadata::new("Kelvin"),
+        ..FieldNameMetadata::default()
+    });
+    let path = ["σ".to_owned(), "İ".to_owned(), "KELVIN".to_owned()];
+    let mut names = vec![name.clone(); 4];
+    names[0].hidden = true;
+    names[1].not_explicit_usable = true;
+    names[2].redundant = true;
+
+    let check = |names: &[FieldName], expected, ambiguous| {
+        let index = tidb_expr::FieldNameIndex::new(names);
+        assert_eq!(super::find_field_name(names, &path), expected);
+        assert_eq!(
+            super::find_field_name_in(names, &path, Some(&index)),
+            expected
+        );
+        assert_eq!(super::field_name_ambiguity(names, &path), ambiguous);
+    };
+    check(&names, Some(3), None);
+    names.push(name);
+    check(&names, None, Some(path.join(".")));
+}

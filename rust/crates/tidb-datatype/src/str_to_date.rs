@@ -119,28 +119,46 @@ pub fn get_format_type(format: &str) -> (bool, bool) {
 
 /// Classifies a format using the original MySQL string bytes.
 #[must_use]
-pub fn get_format_type_bytes(format: &[u8]) -> (bool, bool) {
-    let mut format = skip_whitespace(format);
-    let mut is_duration = false;
-    let mut is_date = false;
-    while !format.is_empty() {
-        let Ok((token, remaining)) = next_token(format) else {
-            break;
-        };
-        format = remaining;
-        match token {
-            b"%h" | b"%H" | b"%i" | b"%I" | b"%s" | b"%S" | b"%k" | b"%l" | b"%f" | b"%r"
-            | b"%T" => is_duration = true,
-            b"%y" | b"%Y" | b"%m" | b"%M" | b"%c" | b"%b" | b"%D" | b"%d" | b"%e" => {
-                is_date = true;
-            }
-            _ => {}
+pub fn get_format_type_bytes(mut format: &[u8]) -> (bool, bool) {
+    const TIME: u8 = 1;
+    const DATE: u8 = 2;
+    const FLAGS: [u8; 256] = {
+        let mut t = [0; 256];
+        let mut i = 0;
+        while i < 256 {
+            t[i] = match i as u8 {
+                b'h' | b'H' | b'i' | b'I' | b's' | b'S' | b'k' | b'l' | b'f' | b'r' | b'T' => TIME,
+                b'y' | b'Y' | b'm' | b'M' | b'c' | b'b' | b'D' | b'd' | b'e' => DATE,
+                _ => 0,
+            };
+            i += 1;
         }
-        if is_duration && is_date {
+        t
+    };
+    let mut fields = 0;
+    // Only directives classify the format. Consume both bytes of
+    // a directive, including a doubled percent, before looking again.
+    while let [first, field, rest @ ..] = format {
+        if *first != b'%' {
+            format = if *field == b'%' {
+                &format[1..]
+            } else if rest.len() >= 16 && rest[0] != b'%' {
+                let Some(i) = memchr::memchr(b'%', rest) else {
+                    break;
+                };
+                &rest[i..]
+            } else {
+                rest
+            };
+            continue;
+        }
+        format = rest;
+        fields |= FLAGS[*field as usize];
+        if fields == (TIME | DATE) {
             break;
         }
     }
-    (is_duration, is_date)
+    (fields & TIME != 0, fields & DATE != 0)
 }
 
 fn parse_format(
@@ -430,11 +448,22 @@ fn skip_whitespace(mut input: &[u8]) -> &[u8] {
 
 #[cold]
 fn skip_unicode_whitespace(mut input: &[u8]) -> &[u8] {
-    while let Some((character, width)) = first_character(input) {
-        if !character.is_whitespace() {
-            break;
+    loop {
+        match input {
+            [b'\t'..=b'\r' | b' ', rest @ ..] => input = rest,
+            // U+0085 and U+00A0 are the only non-ASCII Latin-1 spaces.
+            [0xc2, 0x85 | 0xa0, rest @ ..] => input = rest,
+            [0x80..=0xff, ..] => {
+                let Some((ch, width)) = first_character(input) else {
+                    break;
+                };
+                if !ch.is_whitespace() {
+                    break;
+                }
+                input = &input[width..];
+            }
+            _ => break,
         }
-        input = &input[width..];
     }
     input
 }
@@ -444,10 +473,32 @@ fn first_character(input: &[u8]) -> Option<(char, usize)> {
     Some((char::from_u32(codepoint)?, width))
 }
 
-fn skip_class(input: &[u8], predicate: fn(char) -> bool) -> &[u8] {
+fn skip_class(input: &[u8], predicate: impl Fn(char) -> bool) -> &[u8] {
     let mut index = 0;
     let mut end = 0;
-    while let Some((character, width)) = first_character(&input[index..]) {
+    // Handle homogeneous ASCII prefixes in blocks. The scalar loop
+    // below preserves Go's byte offset at a multibyte or invalid rune.
+    while let Some(chunk) = input[index..].first_chunk::<16>() {
+        if !chunk.is_ascii()
+            || !chunk
+                .iter()
+                .fold(true, |ok, &b| ok & predicate(char::from(b)))
+        {
+            break;
+        }
+        index += chunk.len();
+        end = index;
+    }
+    while index < input.len() {
+        let tail = &input[index..];
+        let (character, width) = match tail {
+            [a @ 0x00..=0x7f, ..] => (char::from(*a), 1),
+            [a @ 0xc2..=0xc3, b @ 0x80..=0xbf, ..] => (char::from(((a & 3) << 6) | (b & 0x3f)), 2),
+            _ => match first_character(tail) {
+                Some(v) => v,
+                None => break,
+            },
+        };
         if !predicate(character) {
             break;
         }
@@ -458,9 +509,52 @@ fn skip_class(input: &[u8], predicate: fn(char) -> bool) -> &[u8] {
     &input[end..]
 }
 
+// Go unicode.IsLetter, IsNumber and IsPunct use a Latin-1 property
+// table. In particular, not every ASCII symbol is punctuation.
+const LETTER: u8 = 1;
+const NUMBER: u8 = 2;
+const PUNCT: u8 = 3;
+const LATIN1_CLASS: [u8; 256] = {
+    let mut entries = [0; 256];
+    let mut i = 0;
+    while i < entries.len() {
+        entries[i] = match i as u8 {
+            b'a'..=b'z'
+            | b'A'..=b'Z'
+            | 0xaa
+            | 0xb5
+            | 0xba
+            | 0xc0..=0xd6
+            | 0xd8..=0xf6
+            | 0xf8..=0xff => LETTER,
+            b'0'..=b'9' | 0xb2 | 0xb3 | 0xb9 | 0xbc..=0xbe => NUMBER,
+            b'!'..=b'#'
+            | b'%'..=b'*'
+            | b','..=b'/'
+            | b':'..=b';'
+            | b'?'..=b'@'
+            | b'['..=b']'
+            | b'_'
+            | b'{'
+            | b'}'
+            | 0xa1
+            | 0xa7
+            | 0xab
+            | 0xb6
+            | 0xb7
+            | 0xbb
+            | 0xbf => PUNCT,
+            _ => 0,
+        };
+        i += 1;
+    }
+    entries
+};
+
+#[inline]
 fn is_go_letter(character: char) -> bool {
-    if character.is_ascii() {
-        return character.is_ascii_alphabetic();
+    if (character as u32) < 256 {
+        return LATIN1_CLASS[character as usize] == LETTER;
     }
     matches!(
         get_general_category(character),
@@ -472,9 +566,10 @@ fn is_go_letter(character: char) -> bool {
     ) || unicode_delta::added_letters(character)
 }
 
+#[inline]
 fn is_go_number(character: char) -> bool {
-    if character.is_ascii() {
-        return character.is_ascii_digit();
+    if (character as u32) < 256 {
+        return LATIN1_CLASS[character as usize] == NUMBER;
     }
     matches!(
         get_general_category(character),
@@ -488,7 +583,12 @@ fn is_go_number(character: char) -> bool {
 ///
 /// The expression-level `STR_TO_DATE` implementation shares this classifier
 /// so both Rust owners consume exactly the same source-version table.
+#[inline]
 pub fn is_go_punctuation(character: char) -> bool {
+    // Unicode punctuation excludes ASCII symbols such as + and $.
+    if (character as u32) < 256 {
+        return LATIN1_CLASS[character as usize] == PUNCT;
+    }
     matches!(
         get_general_category(character),
         GeneralCategory::ClosePunctuation
@@ -875,5 +975,26 @@ mod tests {
     fn get_format_type_supplemental_rows() {
         assert_eq!(get_format_type("%Y-%m-%d %H:%i:%s"), (true, true));
         assert_eq!(get_format_type("%"), (false, false));
+    }
+
+    #[test]
+    fn format_directives_follow_literal_bytes_and_doubled_percents() {
+        for n in [0, 1, 15, 16, 17, 64] {
+            let mut bytes = vec![0xff; n];
+            bytes.extend_from_slice(b"%%Y%S%");
+            assert_eq!(get_format_type_bytes(&bytes), (true, false));
+            bytes.push(b'Y');
+            assert_eq!(get_format_type_bytes(&bytes), (true, true));
+        }
+    }
+
+    #[test]
+    fn skip_class_leaves_the_tail_of_the_last_multibyte_match() {
+        let mut bytes = vec![b'?'; 32];
+        bytes.extend_from_slice("¡+".as_bytes());
+        assert_eq!(skip_class(&bytes, is_go_punctuation), &[0xa1, b'+']);
+        assert_eq!(skip_class(b"abc\xc3\xbf!?", is_go_letter), b"\xbf!?");
+        assert_eq!(skip_class(b"3\xc2\xb2\xff", is_go_number), b"\xb2\xff");
+        assert_eq!(skip_whitespace(b"\xc2\x85 \xc2\xa0\xff"), b"\xff");
     }
 }

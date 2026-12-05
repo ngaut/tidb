@@ -788,6 +788,112 @@ fn eval_cast_value(
     }
 }
 
+/// Read native temporal scalars and TIME text directly from non-NULL columns.
+#[inline]
+pub(crate) fn cast_temporal_column(
+    signature: tidb_proto::tipb::ScalarFuncSig,
+    arg: &crate::expression::Expression,
+    row: tidb_chunk::row::Row<'_>,
+    target: &FieldType,
+    ctx: &dyn crate::Columns,
+) -> Option<Result<Datum, EvalError>> {
+    use tidb_datatype::{BinaryJSON, TimeType};
+    use tidb_proto::tipb::ScalarFuncSig::{
+        CastJsonAsDuration, CastJsonAsTime, CastStringAsDuration,
+    };
+    let fsp = target.decimal();
+    if !(0..=tidb_datatype::MAX_FSP).contains(&fsp) {
+        return None;
+    }
+    match (signature, target.code()) {
+        (CastStringAsDuration, FieldTypeCode::Duration) => {
+            let (index, _) = crate::scalar_function::string_column(arg)?;
+            let text = std::str::from_utf8(row.try_borrow_var_bytes(index)?).ok()?;
+            return Some(text_duration(ctx, text, fsp, false));
+        }
+        (CastJsonAsTime, FieldTypeCode::Date | FieldTypeCode::Datetime)
+        | (CastJsonAsDuration, FieldTypeCode::Duration) => {}
+        _ => return None,
+    }
+    let (&code, payload) = crate::builtin_ext::json::packed_document(arg, row)?.split_first()?;
+    match (code, target.code()) {
+        (JSON_TYPE_CODE_STRING, FieldTypeCode::Duration) => {
+            let text = BinaryJSON::unquote_payload(code, payload)?.ok()?;
+            Some(text_duration(ctx, &text, fsp, true))
+        }
+        (JSON_TYPE_CODE_DURATION, FieldTypeCode::Duration) if payload.len() == 12 => Some(
+            BinaryJSON::decode_duration(code, payload)
+                .map(Datum::Duration)
+                .map_err(|_| EvalError::Unsupported("JSON duration payload")),
+        ),
+        (JSON_TYPE_CODE_DATE | JSON_TYPE_CODE_DATETIME | JSON_TYPE_CODE_TIMESTAMP, target)
+            if payload.len() == 8 =>
+        {
+            let kind = match target {
+                FieldTypeCode::Duration => return Some(json_calendar_duration(code, payload, fsp)),
+                FieldTypeCode::Date => TimeType::Date,
+                FieldTypeCode::Datetime => TimeType::DateTime,
+                _ => return None,
+            };
+            let fsp = if kind == TimeType::Date { 0 } else { fsp };
+            Some(json_calendar(code, payload, kind, fsp).map(Datum::Time))
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn json_calendar_duration(code: u8, payload: &[u8], fsp: i64) -> Result<Datum, EvalError> {
+    tidb_datatype::BinaryJSON::decode_time(code, payload, fsp)
+        .map_err(|_| EvalError::Unsupported("JSON time payload"))?
+        .to_duration()
+        .map_err(|_| EvalError::Unsupported("JSON time conversion"))?
+        .round_frac(fsp)
+        .map(Datum::Duration)
+        .map_err(|_| EvalError::Unsupported("JSON time precision"))
+}
+
+#[inline]
+fn json_calendar(
+    code: u8,
+    payload: &[u8],
+    kind: tidb_datatype::TimeType,
+    fsp: i64,
+) -> Result<tidb_datatype::Time, EvalError> {
+    let mut time = tidb_datatype::BinaryJSON::decode_time(code, payload, fsp)
+        .map_err(|_| EvalError::Unsupported("JSON calendar payload"))?;
+    time.set_kind(kind);
+    Ok(truncate_clock_for_date(time, kind))
+}
+
+fn text_duration(
+    ctx: &dyn crate::Columns,
+    text: &str,
+    fsp: i64,
+    json: bool,
+) -> Result<Datum, EvalError> {
+    let value = match parse_duration(ctx, text, fsp) {
+        Ok(parsed)
+            if parsed.event.is_none()
+                || (!json
+                    && matches!(parsed.event, Some(ScalarConversionEvent::RoundedToScale))) =>
+        {
+            return Ok(Datum::Duration(parsed.value));
+        }
+        Ok(parsed) => Datum::Duration(parsed.value),
+        Err(_) if json => Datum::Duration(tidb_datatype::MySqlDuration::from_raw_parts(0, 0)),
+        Err(_) => Datum::Null,
+    };
+    crate::expression_errors::handle_truncate(
+        ctx,
+        &format!(
+            "Truncated incorrect time value: '{}'",
+            tidb_datatype::warning_subject_byte_cap(text)
+        ),
+    )?;
+    Ok(value)
+}
+
 /// `CAST(expr AS TIME[(fsp)])` returns TiDB's elapsed-time datum, not a
 /// calendar string. The source type selects the Go signature: numeric inputs
 /// turn a truncation/overflow into `NULL`, while string inputs retain the
@@ -812,10 +918,6 @@ pub(crate) fn cast_to_duration_in(
     fsp: i64,
     vectorized: bool,
 ) -> Result<Datum, EvalError> {
-    let input = v.sql_string().unwrap_or_else(|_| "<binary>".to_owned());
-    let target = FieldType::new(FieldTypeCode::Duration).with_decimal(fsp);
-    let source_eval_type = source.map(FieldType::eval_type);
-
     if let Datum::Json(value) = v {
         match value.type_code() {
             JSON_TYPE_CODE_DURATION => {
@@ -825,45 +927,30 @@ pub(crate) fn cast_to_duration_in(
                     .map_err(|_| EvalError::Unsupported("JSON duration payload"))
             }
             JSON_TYPE_CODE_DATE | JSON_TYPE_CODE_DATETIME | JSON_TYPE_CODE_TIMESTAMP => {
-                let time = value
-                    .as_time(fsp)
-                    .map_err(|_| EvalError::Unsupported("JSON time payload"))?;
-                let duration = time
-                    .to_duration()
-                    .map_err(|_| EvalError::Unsupported("JSON time conversion"))?;
-                return duration
-                    .round_frac(fsp)
-                    .map(Datum::Duration)
-                    .map_err(|_| EvalError::Unsupported("JSON time precision"));
+                return json_calendar_duration(value.type_code(), value.value(), fsp);
             }
             JSON_TYPE_CODE_STRING => {
                 let text = value
-                    .unquote()
+                    .unquoted_text()
                     .map_err(|_| EvalError::Unsupported("JSON string payload"))?;
-                let parsed = parse_duration(ctx, &text, fsp);
-                let value = match parsed {
-                    Ok(parsed) if parsed.event.is_none() => {
-                        return Ok(Datum::Duration(parsed.value))
-                    }
-                    Ok(parsed) => parsed.value,
-                    Err(_) => tidb_datatype::MySqlDuration::from_raw_parts(0, 0),
-                };
-                crate::expression_errors::handle_truncate(ctx, &format!(
-                    "Truncated incorrect time value: '{}'",
-                    tidb_datatype::warning_subject_byte_cap(&text)
-                ))?;
-                return Ok(Datum::Duration(value));
+                return text_duration(ctx, &text, fsp, true);
             }
             _ => {
-                crate::expression_errors::handle_truncate(ctx, &format!(
-                    "Truncated incorrect {} value: '{}'",
-                    if vectorized { "time" } else { "TIME" },
-                    tidb_datatype::warning_subject_byte_cap(&input)
-                ))?;
+                crate::expression_errors::handle_truncate(
+                    ctx,
+                    &format!(
+                        "Truncated incorrect {} value: '{}'",
+                        if vectorized { "time" } else { "TIME" },
+                        tidb_datatype::warning_subject_byte_cap(&value.to_string())
+                    ),
+                )?;
                 return Ok(Datum::Null);
             }
         }
     }
+
+    let input = || v.sql_string().unwrap_or_else(|_| "<binary>".to_owned());
+    let source_eval_type = source.map(FieldType::eval_type);
 
     let numeric = matches!(
         source_eval_type,
@@ -889,7 +976,7 @@ pub(crate) fn cast_to_duration_in(
     } else if matches!(v, Datum::Time(_) | Datum::Duration(_)) {
         let zone = ctx.time_zone();
         v.convert_to_in_context(
-            &target,
+            &FieldType::new(FieldTypeCode::Duration).with_decimal(fsp),
             &tidb_datatype::ConversionContext::new(
                 ctx.type_flags(),
                 tidb_datatype::ConversionLocation::from_time_zone(&zone),
@@ -900,7 +987,23 @@ pub(crate) fn cast_to_duration_in(
         // The conversion's error is the truncation this cast reports itself.
         .map(|converted| (converted.value, converted.error.map(|_| ScalarConversionEvent::Truncated)))
     } else {
-        parse_duration(ctx, &input, fsp)
+        if !numeric {
+            match v {
+                Datum::String(s) => {
+                    return text_duration(ctx, s.as_utf8().unwrap_or("<binary>"), fsp, false)
+                }
+                Datum::Bytes(b) => {
+                    return text_duration(
+                        ctx,
+                        std::str::from_utf8(b).unwrap_or("<binary>"),
+                        fsp,
+                        false,
+                    )
+                }
+                _ => {}
+            }
+        }
+        parse_duration(ctx, &input(), fsp)
             .map(|converted| (Datum::Duration(converted.value), converted.event))
             .map_err(|error| DatumValueError::Comparison(error.to_string()))
     };
@@ -908,20 +1011,26 @@ pub(crate) fn cast_to_duration_in(
     match converted {
         Ok((value, None | Some(ScalarConversionEvent::RoundedToScale))) => Ok(value),
         Ok((value, Some(_))) => {
-            crate::expression_errors::handle_truncate(ctx, &format!(
-                "Truncated incorrect time value: '{}'",
-                tidb_datatype::warning_subject_byte_cap(&input)
-            ))?;
+            crate::expression_errors::handle_truncate(
+                ctx,
+                &format!(
+                    "Truncated incorrect time value: '{}'",
+                    tidb_datatype::warning_subject_byte_cap(&input())
+                ),
+            )?;
             Ok(if numeric { Datum::Null } else { value })
         }
         Err(DatumValueError::Unsupported(_, _)) => {
             Err(EvalError::Unsupported("CAST AS TIME source datum"))
         }
         Err(_) => {
-            crate::expression_errors::handle_truncate(ctx, &format!(
-                "Truncated incorrect time value: '{}'",
-                tidb_datatype::warning_subject_byte_cap(&input)
-            ))?;
+            crate::expression_errors::handle_truncate(
+                ctx,
+                &format!(
+                    "Truncated incorrect time value: '{}'",
+                    tidb_datatype::warning_subject_byte_cap(&input())
+                ),
+            )?;
             Ok(Datum::Null)
         }
     }
@@ -1500,7 +1609,7 @@ fn decimal_prefix(s: &str) -> Decimal {
     }
     let mut d = Decimal::from_literal(&base);
     if negative {
-        d = d.negate();
+        d.negate_in_place();
     }
     d
 }
@@ -1717,19 +1826,13 @@ fn cast_to_time_value_in(
     fsp: Option<i64>,
     vectorized: bool,
 ) -> Result<Option<tidb_datatype::Time>, EvalError> {
-    let json_string;
-    let is_json_string =
-        matches!(v, Datum::Json(value) if value.type_code() == JSON_TYPE_CODE_STRING);
-    let v = if let Datum::Json(value) = v {
+    if let Datum::Json(value) = v {
         match value.type_code() {
             JSON_TYPE_CODE_DATE | JSON_TYPE_CODE_DATETIME | JSON_TYPE_CODE_TIMESTAMP => {
                 // Go's native JSON calendar signature only changes type/FSP.
                 // It neither rounds the packed clock nor runs Time.Convert.
-                let mut time = value
-                    .as_time(fsp.unwrap_or(6))
-                    .map_err(|_| EvalError::Unsupported("JSON calendar payload"))?;
-                time.set_kind(kind);
-                return Ok(Some(truncate_clock_for_date(time, kind)));
+                return json_calendar(value.type_code(), value.value(), kind, fsp.unwrap_or(6))
+                    .map(Some);
             }
             JSON_TYPE_CODE_DURATION => {
                 let duration = value
@@ -1737,14 +1840,7 @@ fn cast_to_time_value_in(
                     .map_err(|_| EvalError::Unsupported("JSON duration payload"))?;
                 return cast_to_time_value(&Datum::Duration(duration), None, ctx, kind, fsp);
             }
-            JSON_TYPE_CODE_STRING => {
-                json_string = Datum::new_string_datum(
-                    value
-                        .unquote()
-                        .map_err(|_| EvalError::Unsupported("JSON string payload"))?,
-                );
-                &json_string
-            }
+            JSON_TYPE_CODE_STRING => {} // Unquote at the text parser below.
             _ => {
                 let label = match kind {
                     tidb_datatype::TimeType::Date => "date",
@@ -1755,9 +1851,7 @@ fn cast_to_time_value_in(
                 return Ok(None);
             }
         }
-    } else {
-        v
-    };
+    }
     if let Datum::Time(value) = v {
         let flags = ctx.type_flags();
         let zone = ctx.time_zone();
@@ -1855,8 +1949,17 @@ fn cast_to_time_value_in(
             })
             .ok());
     }
-    let Some(s) = coerce_str(v)? else {
-        return Ok(None);
+    let string_source = matches!(v, Datum::String(_) | Datum::Bytes(_) | Datum::Json(_));
+    let s = match v {
+        Datum::Json(value) => value
+            .unquoted_text()
+            .map_err(|_| EvalError::Unsupported("JSON string payload"))?,
+        Datum::String(value) => String::from_utf8_lossy(value.bytes()),
+        Datum::Bytes(value) => String::from_utf8_lossy(value),
+        _ => match coerce_str(v)? {
+            Some(text) => std::borrow::Cow::Owned(text),
+            None => return Ok(None),
+        },
     };
     let modes = ctx.date_modes();
     // Go routes each source TYPE to its own parser, not its text: only the
@@ -1875,15 +1978,11 @@ fn cast_to_time_value_in(
         Ok(parsed) => parsed,
         // Go `builtinCastStringAsTimeSig.evalTime`: a `ParseTime` failure
         // inside strconv is returned as is.
-        Err(Some(tidb_datatype::TimeError::Syntax(message)))
-            if !vectorized && matches!(v, Datum::String(_) | Datum::Bytes(_)) =>
-        {
+        Err(Some(tidb_datatype::TimeError::Syntax(message))) if !vectorized && string_source => {
             return Err(EvalError::Raw(message));
         }
         // Its `vecEvalTime`: `ErrIncorrectDatetimeValue` with the raw text.
-        Err(Some(tidb_datatype::TimeError::Syntax(_)))
-            if matches!(v, Datum::String(_) | Datum::Bytes(_)) =>
-        {
+        Err(Some(tidb_datatype::TimeError::Syntax(_))) if string_source => {
             handle_invalid_time_error(
                 ctx,
                 tidb_errno::errcode::ErrIncorrectDatetimeValue,
@@ -1896,7 +1995,7 @@ fn cast_to_time_value_in(
             // the STRING sources warn `Incorrect datetime value: '<text>'`; the
             // numeric sources parse the INT64/FLOAT reinterpretations and warn
             // `Incorrect time value: '<int64>'` (a u64 overflow reads -1).
-            if matches!(v, Datum::String(_) | Datum::Bytes(_)) {
+            if string_source {
                 invalid_time_warning(ctx, &s, fsp.unwrap_or(0))?;
             } else if matches!(v, Datum::Decimal(_) | Datum::Real(_) | Datum::Float32(_)) {
                 // The DECIMAL/REAL sources read the value through
@@ -1914,7 +2013,7 @@ fn cast_to_time_value_in(
                     _ => v
                         .to_i64()
                         .map(|converted| format!("{}", converted.value))
-                        .unwrap_or_else(|_| s.clone()),
+                        .unwrap_or_else(|_| s.to_string()),
                 };
                 handle_invalid_time_error(
                     ctx,
@@ -1939,7 +2038,7 @@ fn cast_to_time_value_in(
         // Time.Convert's warning, ParseTime's returned error fails this cast.
         return Err(EvalError::Conversion(
             tidb_datatype::types_errors::ERR_TIMESTAMP_IN_DST_TRANSITION
-                .fast_gen_by_args(&[s.into(), ctx.time_zone().dag_zone().0.into()]),
+                .fast_gen_by_args(&[s.into_owned().into(), ctx.time_zone().dag_zone().0.into()]),
         ));
     }
     // Go's SECOND check is the STRING signature's ALONE
@@ -1949,11 +2048,7 @@ fn cast_to_time_value_in(
     // `0`-valued double/decimal column read `0000-00-00 00:00:00`, matching
     // `expression/cast`. Gating this on the text sources keeps the numeric
     // sources on Go's own no-rejection path.
-    if !is_json_string
-        && matches!(v, Datum::String(_) | Datum::Bytes(_))
-        && time.is_zero()
-        && modes.no_zero_date
-    {
+    if matches!(v, Datum::String(_) | Datum::Bytes(_)) && time.is_zero() && modes.no_zero_date {
         // Only the string signature performs this SQL-mode check, using
         // the parsed target's own type and precision in its diagnostic.
         crate::expression_errors::handle_truncate(ctx, &format!("Incorrect datetime value: '{time}'"))?;

@@ -31,7 +31,7 @@ ryu.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }
-smallvec = { workspace = true, features = ["union"] }
+smallvec = { workspace = true, features = ["union", "const_new"] }
 tidb-charset = { path = "../tidb-charset" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-parser-format = { path = "../tidb-parser-format" }

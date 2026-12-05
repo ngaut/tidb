@@ -112,7 +112,7 @@ fn test_get_charset_desc() {
         ("", None),
     ] {
         assert_eq!(
-            get_charset_info(charset).ok().map(|info| info.name),
+            get_charset_info(charset).ok().map(|info| info.name.clone()),
             expected.map(str::to_owned)
         );
     }
@@ -123,8 +123,8 @@ fn test_get_charset_desc() {
 #[test]
 fn test_get_collation_by_name() {
     let _guard = REGISTRY_TEST_LOCK.lock().unwrap();
-    for row in get_supported_collations() {
-        assert_eq!(get_collation_by_name(&row.name).unwrap(), row);
+    for row in get_supported_collations().iter() {
+        assert_eq!(get_collation_by_name(&row.name).unwrap(), *row);
     }
     assert_eq!(
         get_collation_by_name("non_exist").unwrap_err().to_string(),
@@ -142,6 +142,7 @@ fn test_valid_custom_charset() {
         description: "Custom".to_owned(),
         maxlen: 4,
     });
+    let snapshot = get_charset_info("custom").unwrap();
     add_collation(CollationInfo {
         id: 99_999,
         charset_name: "custom".to_owned(),
@@ -150,11 +151,44 @@ fn test_valid_custom_charset() {
         sortlen: 8,
         pad_attribute: PAD_NONE.to_owned(),
     });
+    assert!(snapshot.collations.is_empty());
+    let updated = get_charset_info("custom").unwrap();
+    assert_eq!(updated.collations["custom_collation"].id, 99_999);
     assert!(valid_charset_and_collation("custom", "custom_collation"));
     assert!(!valid_charset_and_collation("utf8", "utf8_invalid_ci"));
     assert_eq!(get_collation_by_id(99_999).unwrap().sortlen, 8);
     remove_charset("custom");
     assert!(get_charset_info("custom").is_err());
+}
+
+#[test]
+fn supported_rows_survive_nested_edits_and_refresh_across_threads() {
+    use tidb_charset::{add_supported_collation, charset::with_supported_collations};
+
+    let _guard = REGISTRY_TEST_LOCK.lock().unwrap();
+    let initial = get_supported_collations();
+    assert!(std::ptr::eq(&initial[..], &get_supported_collations()[..]));
+    let mut extra = initial[0].clone();
+    extra.name = "extra_supported".to_owned();
+    std::thread::spawn(move || add_supported_collation(extra))
+        .join()
+        .unwrap();
+    let extended = get_supported_collations();
+    assert_eq!(extended.len(), initial.len() + 1);
+    with_supported_collations(false, |outer| {
+        assert!(std::ptr::eq(outer, &extended[..]));
+        assert_eq!(&outer[..initial.len()], &initial[..]);
+        assert_eq!(outer.last().unwrap().name, "extra_supported");
+        // The parser removes by collation name. Removing the final row
+        // also restores the process-wide list for other tests.
+        with_supported_collations(false, |inner| {
+            remove_charset("extra_supported");
+            assert_eq!(get_supported_collations(), initial);
+            assert_eq!(inner, outer);
+        });
+    });
+    assert_eq!(extended.last().unwrap().name, "extra_supported");
+    assert_eq!(get_supported_collations(), initial);
 }
 
 #[test]

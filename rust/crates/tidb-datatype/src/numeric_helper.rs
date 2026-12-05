@@ -112,58 +112,139 @@ pub fn truncate_float_to_string(value: f64, decimal: i32) -> String {
 }
 
 /// Parses a signed integer in TiDB's best-effort mode.
+#[inline]
 pub fn string_to_int(value: &str) -> Result<i64, (i64, StringToIntError)> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Err((0, StringToIntError::Truncated));
+    string_bytes_to_int(value.as_bytes())
+}
+
+// Go uses just space and tab before a decimal, but strings.TrimSpace
+// around a signed integer, an exponent, or a numeric suffix.
+#[inline]
+pub(crate) fn trim_numeric_start<const DECIMAL: bool>(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if !numeric_space::<DECIMAL>(first) {
+            if DECIMAL || first.is_ascii() {
+                break;
+            }
+        } else if bytes.len() < 16 {
+            bytes = rest;
+            continue;
+        }
+        return trim_numeric_blocks::<DECIMAL>(bytes);
     }
-    let bytes = value.as_bytes();
-    let (negative, mut index) = match bytes[0] {
-        b'-' => (true, 1),
-        b'+' => (false, 1),
-        _ => (false, 0),
-    };
-    let mut magnitude = 0_u64;
-    let mut has_number = false;
-    let mut trailing = false;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if !byte.is_ascii_digit() {
-            trailing = true;
+    bytes
+}
+#[inline]
+fn numeric_space<const DECIMAL: bool>(b: u8) -> bool {
+    (b == b' ') | (b.wrapping_sub(b'\t') <= if DECIMAL { 0 } else { 4 })
+}
+fn trim_numeric_blocks<const DECIMAL: bool>(mut bytes: &[u8]) -> &[u8] {
+    let space = numeric_space::<DECIMAL>;
+    while let Some(&first) = bytes.first() {
+        if space(first) {
+            while let Some((group, rest)) = bytes.split_first_chunk::<16>() {
+                if group != &[first; 16] && !group.iter().fold(true, |all, &b| all & space(b)) {
+                    break;
+                }
+                bytes = rest;
+            }
+            let n = bytes.iter().take_while(|&&b| space(b)).count();
+            bytes = &bytes[n..];
+        } else if !DECIMAL && !first.is_ascii() {
+            let Ok((codepoint, n)) = crate::collation::decode_rune(bytes) else {
+                break;
+            };
+            if !char::from_u32(codepoint).is_some_and(char::is_whitespace) {
+                break;
+            }
+            bytes = &bytes[n..];
+        } else {
             break;
         }
-        has_number = true;
-        let Some(next) = magnitude
-            .checked_mul(10)
-            .and_then(|number| number.checked_add(u64::from(byte - b'0')))
-        else {
-            return Err((
-                if negative { i64::MIN } else { i64::MAX },
-                StringToIntError::BadNumber,
-            ));
-        };
-        magnitude = next;
-        index += 1;
     }
-    if !has_number {
+    bytes
+}
+
+/// Go types.strToInt is shared with decimal exponents, which can arrive
+/// as raw bytes. Invalid UTF-8 cannot be whitespace or a digit.
+#[inline]
+pub(crate) fn string_bytes_to_int(bytes: &[u8]) -> Result<i64, (i64, StringToIntError)> {
+    let bytes = trim_numeric_start::<false>(bytes);
+    let (negative, mut digits) = match bytes {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        _ => (false, bytes),
+    };
+    if !digits.first().is_some_and(u8::is_ascii_digit) {
         return Err((0, StringToIntError::Truncated));
     }
-    let limit = i64::MAX as u64 + u64::from(negative);
-    if magnitude > limit {
-        return Err((
-            if negative { i64::MIN } else { i64::MAX },
-            StringToIntError::BadNumber,
-        ));
+    // Every magnitude up to 18 decimal digits fits in i64.
+    if digits.len() <= 18 {
+        let mut value = 0i64;
+        while let Some((&b, rest)) = digits.split_first() {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            value = value * 10 + i64::from(b - b'0');
+            digits = rest;
+        }
+        return integer_with_suffix(if negative { -value } else { value }, digits);
     }
-    let output = if negative {
-        (0_u64.wrapping_sub(magnitude)) as i64
+    parse_large_integer(negative, digits)
+}
+fn parse_large_integer(negative: bool, mut digits: &[u8]) -> Result<i64, (i64, StringToIntError)> {
+    if digits.len() >= 20 && digits[0] == b'0' {
+        while let Some((zeros, rest)) = digits.split_first_chunk::<16>() {
+            if zeros != b"0000000000000000" {
+                break;
+            }
+            digits = rest;
+        }
+        let zeros = digits.iter().take_while(|&&b| b == b'0').count();
+        digits = &digits[zeros..];
+    }
+    let mut n = 0;
+    let mut magnitude = 0u64;
+    for &digit in digits.iter().take(19) {
+        if !digit.is_ascii_digit() {
+            break;
+        }
+        magnitude = magnitude * 10 + u64::from(digit - b'0');
+        n += 1;
+    }
+    digits = &digits[n..];
+    // With leading zeros removed, only the twentieth digit may
+    // overflow the accumulator. Any further digits always do.
+    if let [d @ b'0'..=b'9', rest @ ..] = digits {
+        let Some(total) = magnitude
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(u64::from(*d - b'0')))
+        else {
+            return Err((0, StringToIntError::BadNumber));
+        };
+        if rest.first().is_some_and(u8::is_ascii_digit) {
+            return Err((0, StringToIntError::BadNumber));
+        }
+        magnitude = total;
+        digits = rest;
+    }
+    if magnitude > i64::MAX as u64 + u64::from(negative) {
+        let limit = if negative { i64::MIN } else { i64::MAX };
+        return Err((limit, StringToIntError::BadNumber));
+    }
+    let value = if negative {
+        magnitude.wrapping_neg()
     } else {
-        magnitude as i64
-    };
-    if trailing {
-        Err((output, StringToIntError::Truncated))
+        magnitude
+    } as i64;
+    integer_with_suffix(value, digits)
+}
+#[inline]
+fn integer_with_suffix(value: i64, digits: &[u8]) -> Result<i64, (i64, StringToIntError)> {
+    if trim_numeric_start::<false>(digits).is_empty() {
+        Ok(value)
     } else {
-        Ok(output)
+        Err((value, StringToIntError::Truncated))
     }
 }
 
@@ -235,6 +316,21 @@ fn fixed_shortest(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsigned_accumulator_overflow_returns_zero() {
+        let bad = StringToIntError::BadNumber;
+        for input in [
+            "18446744073709551616",
+            "-18446744073709551616x",
+            "999999999999999999999",
+        ] {
+            assert_eq!(string_to_int(input), Err((0, bad)));
+        }
+        // Signed overflow still clamps when the magnitude fits in u64.
+        assert_eq!(string_to_int("18446744073709551615"), Err((i64::MAX, bad)));
+        assert_eq!(string_to_int("-18446744073709551615"), Err((i64::MIN, bad)));
+    }
 
     #[test]
     fn test_str_to_int() {

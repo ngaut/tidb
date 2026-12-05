@@ -243,12 +243,12 @@ impl Constant {
                         // Go adjusts the fixed MyDecimal buffer in place. Adding
                         // scale can itself truncate an 81-digit value; this error
                         // is returned directly after any conversion warning.
-                        let mut decimal = value.to_my_decimal().map_err(constant_decimal_error)?;
+                        let mut decimal = value.to_my_decimal().map_err(decimal_error)?;
                         if let Some(error) = decimal.round_in_place(
                             field.decimal() as i32,
                             tidb_datatype::RoundMode::HalfUp,
                         ) {
-                            return Err(constant_decimal_error(error));
+                            return Err(decimal_error(error));
                         }
                         tidb_datatype::Decimal::from_my_decimal(&decimal)
                     } else {
@@ -473,7 +473,7 @@ impl Constant {
     }
 }
 
-fn constant_decimal_error(error: tidb_datatype::DecimalError) -> EvalError {
+pub(crate) fn decimal_error(error: tidb_datatype::DecimalError) -> EvalError {
     use tidb_datatype::DecimalError;
     EvalError::Conversion(match error {
         DecimalError::Truncated => tidb_datatype::types_errors::ERR_TRUNCATED.clone(),

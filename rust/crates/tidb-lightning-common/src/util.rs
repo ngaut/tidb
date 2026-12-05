@@ -4,8 +4,9 @@ use tidb_model::{ColumnInfo, GoShared, TableInfo};
 
 /// Go `EncodeIntRowID`: `codec.EncodeComparableVarint(nil, rowID)`.
 #[must_use]
+#[inline(always)]
 pub fn encode_int_row_id(row_id: i64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(9);
+    let mut out = Vec::new();
     tidb_codec::encode_comparable_varint(&mut out, row_id);
     out
 }
