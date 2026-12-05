@@ -178,8 +178,8 @@ impl Datum {
 
     fn sql_text(&self) -> Result<Cow<'_, [u8]>, DatumStringError> {
         let value = match self {
-            Self::Int(value) => value.to_string().into_bytes(),
-            Self::UInt(value) => value.to_string().into_bytes(),
+            Self::Int(v) => itoa::Buffer::new().format(*v).as_bytes().to_vec(),
+            Self::UInt(v) => itoa::Buffer::new().format(*v).as_bytes().to_vec(),
             Self::Decimal(value) => value.to_string().into_bytes(),
             Self::Real(value) => crate::go_strconv::format_float(*value, b'f', -1, 64).into_bytes(),
             Self::Float32(value) => {
@@ -231,6 +231,8 @@ impl Datum {
     #[inline]
     pub fn truncated_stringify_ref(&self) -> Result<Cow<'_, [u8]>, DatumStringError> {
         match self {
+            Self::Int(v) if v.unsigned_abs() < 1000 => Ok(small_integer(v.unsigned_abs(), *v < 0)),
+            Self::UInt(v) if *v < 1000 => Ok(small_integer(*v, false)),
             Self::String(value) => Ok(truncate_diagnostic_bytes(Cow::Borrowed(value.bytes()))),
             Self::Bytes(value) => Ok(truncate_diagnostic_bytes(Cow::Borrowed(value))),
             Self::Null | Self::MinNotNull | Self::MaxValue => Ok(Cow::Borrowed(b"<nil>")),
@@ -244,8 +246,6 @@ impl Datum {
                 return Ok(truncate_diagnostic_bytes(Cow::Owned(value.to_string().into_bytes())));
             }
             Self::VectorFloat32(value) => value.truncated_string().into_bytes(),
-            Self::Int(value) => value.to_string().into_bytes(),
-            Self::UInt(value) => value.to_string().into_bytes(),
             Self::Real(value) => crate::go_strconv::format_float(*value, b'g', -1, 64).into_bytes(),
             Self::Float32(value) => {
                 crate::go_strconv::format_float(f64::from(*value as f32), b'g', -1, 32).into_bytes()
@@ -332,6 +332,19 @@ pub fn datums_to_bytes(
                 }
                 _ => {}
             }
+        }
+        // Integers never need quoting, truncation or hexadecimal output.
+        // Append directly instead of allocating a temporary string per cell.
+        match datum {
+            Datum::Int(v) => {
+                output.extend_from_slice(itoa::Buffer::new().format(*v).as_bytes());
+                continue;
+            }
+            Datum::UInt(v) => {
+                output.extend_from_slice(itoa::Buffer::new().format(*v).as_bytes());
+                continue;
+            }
+            _ => {}
         }
         let text = datum.sql_text()?;
         let length = text.len();
@@ -424,30 +437,63 @@ pub fn is_printable(value: &[u8]) -> bool {
         || simdutf8::basic::from_utf8(value).is_ok_and(|text| !text.chars().any(char::is_control))
 }
 
+const DIAGNOSTIC_LIMIT: usize = 64;
+
 #[inline]
 fn truncate_diagnostic_bytes(value: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
-    const MAX_LEN: usize = 64;
-    if value.len() <= MAX_LEN {
+    if value.len() <= DIAGNOSTIC_LIMIT {
         return value;
     }
+    Cow::Owned(truncate_long_value(value))
+}
+
+#[inline(never)]
+fn truncate_long_value(value: Cow<'_, [u8]>) -> Vec<u8> {
     const SUFFIX: &[u8] = b"...(len:";
     let mut buffer = itoa::Buffer::new();
     let length = buffer.format(value.len()).as_bytes();
     let mut output = match value {
         Cow::Borrowed(bytes) => {
-            let mut output = Vec::with_capacity(MAX_LEN + SUFFIX.len() + length.len() + 1);
-            output.extend_from_slice(&bytes[..MAX_LEN]);
+            let mut output = Vec::with_capacity(DIAGNOSTIC_LIMIT + SUFFIX.len() + length.len() + 1);
+            output.extend_from_slice(&bytes[..DIAGNOSTIC_LIMIT]);
             output
         }
         Cow::Owned(mut bytes) => {
-            bytes.truncate(MAX_LEN);
+            bytes.truncate(DIAGNOSTIC_LIMIT);
             bytes
         }
     };
     output.extend_from_slice(SUFFIX);
     output.extend_from_slice(length);
     output.push(b')');
-    Cow::Owned(output)
+    output
+}
+
+// Four bytes per entry cover the sign and up to three significant digits.
+// Positive and negative diagnostics can borrow from the same table.
+static SMALL_INTEGERS: [[u8; 4]; 1000] = {
+    let mut digits = [[b'-'; 4]; 1000];
+    let mut i = 0;
+    while i < digits.len() {
+        let mut v = i;
+        let mut pos = 3;
+        loop {
+            digits[i][pos] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+            pos -= 1;
+        }
+        i += 1;
+    }
+    digits
+};
+
+#[inline]
+fn small_integer(magnitude: u64, negative: bool) -> Cow<'static, [u8]> {
+    let first = usize::from(magnitude < 100) + usize::from(magnitude < 10) + usize::from(!negative);
+    Cow::Borrowed(&SMALL_INTEGERS[magnitude as usize][first..])
 }
 
 fn label_bytes(kind: &str, bytes: &[u8]) -> String {
@@ -565,6 +611,32 @@ mod tests {
         assert_eq!(
             Datum::Float32(-3.1111111).sql_string().unwrap(),
             "-3.1111112"
+        );
+    }
+
+    #[test]
+    fn integer_diagnostics_share_small_digits_and_preserve_full_width() {
+        for value in -999_i64..=999 {
+            let datum = Datum::Int(value);
+            let bytes = datum.truncated_stringify_ref().unwrap();
+            assert!(matches!(bytes, Cow::Borrowed(_)));
+            assert_eq!(&bytes[..], value.to_string().as_bytes());
+            if value >= 0 {
+                assert_eq!(
+                    Datum::UInt(value as u64).truncated_stringify_ref().unwrap(),
+                    bytes
+                );
+            }
+        }
+        let values = [
+            Datum::Int(i64::MIN),
+            Datum::UInt(u64::MAX),
+            Datum::Int(-100),
+            Datum::UInt(100),
+        ];
+        assert_eq!(
+            super::datums_to_string(&values, true, true).unwrap(),
+            "(-9223372036854775808, 18446744073709551615, -100, 100)"
         );
     }
 

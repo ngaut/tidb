@@ -87,3 +87,25 @@ fn comparable_bytes_source_rows_round_trip_and_order() {
         assert_eq!(left_encoded.cmp(&right_encoded), expected.reverse());
     }
 }
+
+#[test]
+fn byte_strings_keep_adjacent_values_across_short_length_boundaries() {
+    let bytes: Vec<_> = (0..65).map(|i| (i * 37) as u8).collect();
+    for len in 0..=bytes.len() {
+        let input = &bytes[..len];
+        let mut encoded = vec![0xab];
+        encode_bytes(&mut encoded, input);
+        encode_bytes_desc(&mut encoded, input);
+        encode_compact_bytes(&mut encoded, input);
+        encoded.push(0xcd);
+
+        assert_eq!(encoded[0], 0xab);
+        let (rest, ascending) = decode_bytes(&encoded[1..]).unwrap();
+        let (rest, descending) = decode_bytes_desc(rest).unwrap();
+        let (rest, compact) = decode_compact_bytes(rest).unwrap();
+        assert_eq!(ascending, input);
+        assert_eq!(descending, input);
+        assert_eq!(compact, input);
+        assert_eq!(rest, [0xcd]);
+    }
+}

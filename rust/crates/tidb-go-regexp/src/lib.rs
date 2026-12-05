@@ -32,7 +32,7 @@ mod unicode_class;
 const MAX_CACHED_PATTERN_BYTES: usize = 256;
 const MAX_DIRECT_PATTERN_BYTES: usize = 256;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CompileFlags {
     case_insensitive: bool,
     multi_line: bool,
@@ -447,10 +447,21 @@ fn build_regex(pattern: &str, flags: CompileFlags) -> Result<Regex, String> {
 pub struct RegexpPredicate {
     minimum_len: usize,
     matcher: Matcher,
+    bulk: Option<Box<BulkMatcher>>,
+}
+
+// Short names can use a compact matcher without compiling a full program.
+// For long inputs the general engine's automata amortize their setup cost.
+#[derive(Clone, Debug)]
+struct BulkMatcher {
+    pattern: Box<str>,
+    flags: CompileFlags,
+    regexp: std::sync::OnceLock<Option<Regex>>,
 }
 
 #[derive(Clone, Debug)]
 enum Matcher {
+    Sequence(unicode_class::compound::Sequence),
     Anchored(literal::AnchoredLiterals),
     Unicode(unicode_class::Predicate),
     PrefixedClass(unicode_class::PrefixedClass),
@@ -468,7 +479,27 @@ impl RegexpPredicate {
         if text.len() < self.minimum_len {
             return false;
         }
+        if text.len() >= 1024 {
+            if let Some(bulk) = &self.bulk {
+                // Avoid building a program for a long value we can reject
+                // with the mandatory literal alone.
+                if bulk.regexp.get().is_none() {
+                    match &self.matcher {
+                        Matcher::Sequence(s) if !s.has_prefix(text) => return false,
+                        Matcher::PrefixedClass(c) if !c.has_prefix(text) => return false,
+                        _ => {}
+                    }
+                }
+                if let Some(re) = bulk
+                    .regexp
+                    .get_or_init(|| compile_uncached(&bulk.pattern, bulk.flags).ok())
+                {
+                    return re.is_match(text);
+                }
+            }
+        }
         match &self.matcher {
+            Matcher::Sequence(sequence) => sequence.is_match(text),
             Matcher::Anchored(literals) => literals.is_match(text),
             Matcher::Unicode(predicate) => predicate.is_match(text),
             Matcher::PrefixedClass(predicate) => predicate.is_match(text),
@@ -488,19 +519,32 @@ pub fn compile_predicate(
     multi_line: bool,
     dot_matches_new_line: bool,
 ) -> Result<RegexpPredicate, String> {
+    let bulk = || {
+        Box::new(BulkMatcher {
+            pattern: pattern.into(),
+            flags: CompileFlags {
+                case_insensitive,
+                multi_line,
+                dot_matches_new_line,
+            },
+            regexp: Default::default(),
+        })
+    };
     if pattern.len() <= MAX_DIRECT_PATTERN_BYTES {
         let (body, folded, multiline) = leading_match_flags(pattern, case_insensitive, multi_line);
         let (body, left, right) = strip_anchors(body, multiline);
         if let Some(predicate) = unicode_class::compile(body, left, right, folded) {
             return predicate.map(|predicate| RegexpPredicate {
                 minimum_len: 0,
+                bulk: None,
                 matcher: Matcher::Unicode(predicate),
             });
         }
         if left == Boundary::Text && right == Boundary::Text {
             if let Some(predicate) = unicode_class::PrefixedClass::compile(body, folded) {
                 return Ok(RegexpPredicate {
-                    minimum_len: 0,
+                    minimum_len: predicate.minimum_len(),
+                    bulk: predicate.repeated_property().then(bulk),
                     matcher: Matcher::PrefixedClass(predicate),
                 });
             }
@@ -509,19 +553,36 @@ pub fn compile_predicate(
         {
             return Ok(RegexpPredicate {
                 minimum_len: run.minimum_len(),
+                bulk: None,
                 matcher: Matcher::DotRun(run),
             });
         }
         if let Some(literals) = literal::AnchoredLiterals::compile(body, left, right, folded) {
             return Ok(RegexpPredicate {
                 minimum_len: literals.minimum_len(),
+                bulk: None,
                 matcher: Matcher::Anchored(literals),
             });
+        }
+        if !folded && left != Boundary::Line && right != Boundary::Line {
+            if let Some(sequence) = unicode_class::compound::Sequence::compile(
+                body,
+                left == Boundary::Text,
+                right == Boundary::Text,
+                dot_matches_new_line,
+            ) {
+                return Ok(RegexpPredicate {
+                    minimum_len: sequence.minimum_len(),
+                    bulk: Some(bulk()),
+                    matcher: Matcher::Sequence(sequence),
+                });
+            }
         }
     }
     compile_with_flags(pattern, case_insensitive, multi_line, dot_matches_new_line).map(|regexp| {
         RegexpPredicate {
             minimum_len: 0,
+            bulk: None,
             matcher: Matcher::Regex {
                 check_utf8_boundaries: requires_utf8_boundaries(&regexp),
                 regexp,
@@ -830,6 +891,13 @@ mod tests {
             (r"(?:acct|prod)$", &["west-acct", "prod"], &["prod-east"]),
             (r"^(foo\|bar|dev)$", &["foo|bar", "dev"], &["foo", "bar"]),
             (r"(?i)^kiosk-1$", &["KioſK-1"], &["kiosk-11"]),
+            (r"^db\d{2}$", &["db12"], &["db١٢", "db1"]),
+            (r"^db\D+$", &["db١", "db猫"], &["db9", "db"]),
+            (r"^db\s+$", &["db\t\n\x0c\r "], &["db\x0b", "db\u{a0}"]),
+            (r"^db\S{2}$", &["db\x0b猫"], &["db\t猫", "db猫"]),
+            (r"(?i)^db\w+$", &["DB_ſK"], &["DBé", "DB-"]),
+            (r"(?i)^db\W+$", &["DBé-"], &["DBſ", "DBK"]),
+            (r"^db[A-Za-z0-9_]*$", &["db", "dbId_1"], &["db-", "dbſ"]),
             (r"^db\p{Greek}?$", &["db", "dbα"], &["dbA", "dbαβ"]),
             (r"^db\P{N}$", &["db猫"], &["db", "db٣"]),
             (r"^db\p{Greek}+$", &["dbαβ"], &["db", "dbαA"]),
@@ -1013,6 +1081,41 @@ mod tests {
         assert!(predicate.is_match(text));
         let compiled = compile_predicate(pattern, false, false, false).unwrap();
         assert!(compiled.is_match(text));
+    }
+
+    #[test]
+    fn predicate_sequences_follow_go_rune_and_repeat_boundaries() {
+        for (pattern, hit, miss) in [
+            (r"db\S+\s+\D+\W\w+", "db猫 !é_", "db猫 1é_"),
+            (r"^db(.+)-([^-]+)$", "db--é", "dbx-"),
+            (r"a\w+\d+\D$", "aaa42猫", "aaa42"),
+            (r"^x.\S$", "x猫🙂", "x\n🙂"),
+            (r"^x\s\D$", "x\x0cé", "x\x0bé"),
+            (r"^id\p{^Greek}+$", "id猫", "idα"),
+            (r"ab(a|b)*z", "abababz", "ababcz"),
+            (r"x(a|b)*y.*z$", "xyz", "xay\nz"),
+            (r"(?m)^cat$", "a\ncat\n", "a\ncat!"),
+            (r"a\$b", "za$b", "a-b"),
+        ] {
+            let re = compile_predicate(pattern, false, false, false).unwrap();
+            assert!(re.is_match(hit), "{pattern}");
+            assert!(!re.is_match(miss), "{pattern}");
+        }
+        for pattern in ["x(a|b", "x(a|b)**z", r"^x\w++$"] {
+            assert!(compile_predicate(pattern, false, false, false).is_err());
+        }
+        for (pattern, unit) in [(r"^x(\D+)-(\d+)$", "猫"), (r"^x\p{Greek}+$", "α")] {
+            let re = compile_predicate(pattern, false, false, false).unwrap();
+            for n in [340, 341, 511, 512, 1024, 1] {
+                let mut text = format!("x{}", unit.repeat(n));
+                if unit == "猫" {
+                    text.push_str("-1");
+                }
+                assert!(re.is_match(&text));
+                text.push('!');
+                assert!(!re.is_match(&text));
+            }
+        }
     }
 
     #[test]

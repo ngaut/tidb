@@ -21,6 +21,213 @@ use crate::{counted_repeat_limit, leading_match_flags, CompileFlags};
 
 const MAX_TEXT_BYTES: usize = 63;
 
+/// Shift-And matcher for concatenations of literals, dots and Perl classes.
+/// Each bit represents one rune. Interior, nonadjacent stars can be skipped in one step.
+/// Non-ASCII runes are equivalent for these case-sensitive ASCII patterns.
+#[derive(Clone, Debug)]
+pub(crate) struct Sequence {
+    masks: Box<[u32; 129]>,
+    repeat: u32,
+    skip: u32,
+    accept: u32,
+    prefix: Box<str>,
+    anchored: bool,
+    end: bool,
+}
+
+impl Sequence {
+    pub(crate) fn compile(body: &str, anchored: bool, end: bool, dot_all: bool) -> Option<Self> {
+        if !body.is_ascii() {
+            return None;
+        }
+        let mut tail = body.as_bytes();
+        let mut masks = [0u32; 129];
+        let mut repeat = 0;
+        let mut skip = 0;
+        let (mut any, mut digit, mut word, mut space) = (0, 0, 0, 0);
+        let mut prefix = 0;
+        let mut count = 0;
+        while !tail.is_empty() {
+            let bit = 1u32.checked_shl(count)?;
+            // A single-atom group, e.g. (\d+), has no effect on a predicate.
+            let grouped = tail[0] == b'(';
+            if grouped {
+                tail = &tail[1..];
+            }
+            tail = match tail {
+                [b'\\', code, rest @ ..] => {
+                    match code.to_ascii_lowercase() {
+                        b'd' => digit |= bit,
+                        b'w' => word |= bit,
+                        b's' => space |= bit,
+                        _ => return None,
+                    }
+                    if code.is_ascii_uppercase() {
+                        any |= bit;
+                    }
+                    rest
+                }
+                [b'.', rest @ ..] => {
+                    any |= bit;
+                    if !dot_all {
+                        masks[usize::from(b'\n')] |= bit;
+                    }
+                    rest
+                }
+                [b'[', b'^', except, b']', rest @ ..] if !matches!(except, b'[' | b']' | b'\\') => {
+                    any |= bit;
+                    masks[usize::from(*except)] |= bit;
+                    rest
+                }
+                [b, rest @ ..] if !crate::literal::is_literal_meta(char::from(*b)) => {
+                    masks[usize::from(*b)] |= bit;
+                    if !grouped
+                        && prefix == count as usize
+                        && !matches!(rest.first(), Some(b'+' | b'*'))
+                    {
+                        prefix += 1;
+                    }
+                    let mut rest = rest;
+                    if grouped && rest.starts_with(b"|") {
+                        // Alternatives of single literals share one position.
+                        while let [b'|', arm, more @ ..] = rest {
+                            if crate::literal::is_literal_meta(char::from(*arm)) {
+                                return None;
+                            }
+                            masks[usize::from(*arm)] |= bit;
+                            rest = more;
+                        }
+                        if !rest.starts_with(b")") {
+                            return None;
+                        }
+                    }
+                    rest
+                }
+                _ => return None,
+            };
+            let inner = grouped && !tail.starts_with(b")");
+            if grouped && !inner {
+                tail = tail.strip_prefix(b")")?;
+            }
+            if let Some(rest) = tail.strip_prefix(b"+") {
+                repeat |= bit;
+                tail = rest;
+            } else if let Some(rest) = tail.strip_prefix(b"*") {
+                if count == 0 || skip & (bit >> 1) != 0 {
+                    return None;
+                }
+                repeat |= bit;
+                skip |= bit;
+                tail = rest;
+            }
+            if inner {
+                tail = tail.strip_prefix(b")")?;
+            }
+            count += 1;
+        }
+        if count == 0 || prefix == count as usize {
+            return None;
+        }
+        let accept = 1 << (count - 1);
+        if skip & accept != 0 {
+            return None;
+        }
+        // Each atom has a distinct bit. Toggling all entries for a
+        // negated atom complements its membership, including non-ASCII.
+        for (i, mask) in masks.iter_mut().enumerate() {
+            let b = i as u8;
+            *mask ^= any;
+            if b.is_ascii_digit() {
+                *mask ^= digit;
+            }
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                *mask ^= word;
+            }
+            if b.is_ascii_whitespace() {
+                *mask ^= space;
+            }
+        }
+        Some(Self {
+            masks: Box::new(masks),
+            repeat,
+            skip,
+            accept,
+            prefix: body[..prefix].into(),
+            anchored,
+            end,
+        })
+    }
+
+    pub(crate) fn has_prefix(&self, text: &str) -> bool {
+        if self.anchored {
+            text.starts_with(self.prefix.as_ref())
+        } else {
+            crate::literal::contains_literal(text, &self.prefix)
+        }
+    }
+
+    pub(crate) fn minimum_len(&self) -> usize {
+        (self.accept.trailing_zeros() + 1 - self.skip.count_ones()) as usize
+    }
+
+    pub(crate) fn is_match(&self, text: &str) -> bool {
+        let mut bytes = text.as_bytes();
+        if self.end && !self.anchored {
+            // End-anchored searches can stop at the first valid start.
+            let mut active = 0;
+            let mut start = self.accept;
+            for &b in bytes.iter().rev() {
+                if b & 0xc0 == 0x80 {
+                    continue;
+                }
+                let next = (active >> 1) | start;
+                active = (next | ((next & self.skip) >> 1) | (active & self.repeat))
+                    & self.masks[usize::from(b.min(128))];
+                if active == 0 || active & 1 != 0 {
+                    return active != 0;
+                }
+                start = 0;
+            }
+            return false;
+        }
+        let mut active = 0;
+        let mut start = 1;
+        if self.anchored && !self.prefix.is_empty() {
+            let Some(tail) = bytes.strip_prefix(self.prefix.as_bytes()) else {
+                return false;
+            };
+            bytes = tail;
+            active = 1 << (self.prefix.len() - 1);
+            start = 0;
+        } else if !self.prefix.is_empty() {
+            let Some(first) = memchr::memmem::find(bytes, self.prefix.as_bytes()) else {
+                return false;
+            };
+            bytes = &bytes[first..];
+        }
+        for &b in bytes {
+            if b & 0xc0 == 0x80 {
+                continue;
+            }
+            // Advance each live match, retain repeatable positions, and
+            // start a new match at each rune for unanchored searches.
+            let next = (active << 1) | start;
+            active = (next | ((next & self.skip) << 1) | (active & self.repeat))
+                & self.masks[usize::from(b.min(128))];
+            if !self.end && active & self.accept != 0 {
+                return true;
+            }
+            if self.anchored {
+                if active == 0 {
+                    return false;
+                }
+                start = 0;
+            }
+        }
+        active & self.accept != 0
+    }
+}
+
 pub(super) fn match_ascii_pair(text: &str, body: &str) -> Option<bool> {
     let (first, tail) = split_ascii_bracket(body)?;
     let (quantifier, tail) = split_repeat(tail)?;

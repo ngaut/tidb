@@ -399,3 +399,23 @@ fn binary_literal_source_boundaries_stay_explicit() {
     let raw = BinaryLiteral::from(&[0xff, 0x00, 0xfe]);
     assert_eq!(raw.to_raw_bytes(), &[0xff, 0x00, 0xfe]);
 }
+
+#[test]
+fn literal_conversions_preserve_bytes_across_inline_boundary() {
+    for len in [0, 1, INLINE_BYTES - 1, INLINE_BYTES, INLINE_BYTES + 1] {
+        let mut bytes = Vec::with_capacity(2 * INLINE_BYTES);
+        bytes.extend((0..len).map(|index| index as u8));
+        let literal = BinaryLiteral::from(bytes.clone());
+        let from_bits = parse_bit_str(&literal.to_bit_literal_string(false)).unwrap();
+        let hex = if len == 0 {
+            "0x".to_owned()
+        } else {
+            literal.to_string()
+        };
+        let from_hex = parse_hex_str(&hex).unwrap();
+        assert_eq!(from_bits, from_hex);
+        assert_eq!(from_hex, BinaryLiteral::from(bytes.as_slice()));
+        assert_eq!(from_bits.into_bytes(), bytes);
+        assert_eq!(from_hex.clone(), BinaryLiteral::from(bytes));
+    }
+}

@@ -33,7 +33,7 @@ impl AnchoredLiterals {
         right: Boundary,
         folded: bool,
     ) -> Option<Self> {
-        if left != Boundary::Text && right != Boundary::Text {
+        if left != Boundary::Text && right != Boundary::Text && strip_group(body).is_some() {
             return None;
         }
         let mut buffer = [0; MAX_DIRECT_PATTERN_BYTES];
@@ -337,7 +337,7 @@ fn match_unanchored_dot_run(mut text: &str, prefix: &str, suffix: &str, plus: bo
     false
 }
 
-fn is_literal_meta(ch: char) -> bool {
+pub(super) fn is_literal_meta(ch: char) -> bool {
     regex_syntax::is_meta_character(ch) && !matches!(ch, '-' | '#' | '&' | '~')
 }
 
@@ -375,8 +375,22 @@ pub(super) fn strip_group(pattern: &str) -> Option<&str> {
         .strip_suffix(')')
 }
 
+pub(super) fn contains_literal(text: &str, literal: &str) -> bool {
+    let Some(&first) = literal.as_bytes().first() else {
+        return true;
+    };
+    let Some(i) = memchr(first, text.as_bytes()) else {
+        return false;
+    };
+    text.as_bytes()[i..].starts_with(literal.as_bytes())
+        || memmem::find(&text.as_bytes()[i + 1..], literal.as_bytes()).is_some()
+}
+
 fn match_literal(text: &str, literal: &str, left: Boundary, right: Boundary, folded: bool) -> bool {
     if left == Boundary::Anywhere && right == Boundary::Anywhere {
+        if !folded {
+            return contains_literal(text, literal);
+        }
         return match_unanchored_literal(text, literal, folded).unwrap();
     }
     if left == Boundary::Text && right == Boundary::Text {

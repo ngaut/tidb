@@ -367,7 +367,7 @@ pub(crate) fn json_length_row(
 }
 
 #[inline]
-fn packed_document<'row>(
+pub(crate) fn packed_document<'row>(
     arg: &crate::expression::Expression,
     row: tidb_chunk::row::Row<'row>,
 ) -> Option<&'row [u8]> {
@@ -470,7 +470,7 @@ pub(super) fn json_pretty(
         return Ok(Datum::Null);
     };
     Ok(Datum::new_string_datum(tidb_datatype::json_scanner::indent(
-        &document.to_string(),
+        &document.marshal_json(),
         "  ",
     )))
 }

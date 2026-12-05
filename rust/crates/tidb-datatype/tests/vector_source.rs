@@ -457,3 +457,40 @@ fn vector_distance_rounding_matches_go_arm64() {
         0x3feb_0293_ce85_0ded
     );
 }
+
+#[test]
+fn truncated_vector_rounding_and_unaligned_preview_match_go() {
+    let vector = VectorFloat32::must_create(vec![0.125, 1.75, 9.95, 99.5, -0.0, 3.0]);
+    // The float32 nearest 9.95 is below the tie. 99.5 is exactly halfway.
+    let expected = "[0.12,1.8,9.9,1e+02,-0,(1 more)...]";
+    assert_eq!(vector.truncated_string(), expected);
+
+    let mut unaligned = vec![0];
+    vector.serialize_to(&mut unaligned);
+    assert!(VectorFloat32Ref::from_encoded(&unaligned[1..unaligned.len() - 1]).is_err());
+    unaligned.push(0xff);
+    let view = VectorFloat32Ref::from_encoded(&unaligned[1..]).unwrap();
+    assert_eq!(view.truncated_string(), expected);
+
+    let extremes = wire(&[1, f32::MAX.to_bits(), f32::INFINITY.to_bits(), f32::NAN.to_bits()]);
+    let view = VectorFloat32Ref::from_encoded(&extremes).unwrap();
+    assert_eq!(view.truncated_string(), "[1.4e-45,3.4e+38,+Inf,NaN]");
+}
+
+#[test]
+fn short_vector_results_are_independent_and_check_errors_in_order() {
+    for len in [7, 8] {
+        let a = VectorFloat32::must_create(vec![1.0; len]);
+        let mut b = a.clone();
+        b.elements_mut()[0] = -2.0;
+        let sum = a.add(&b).unwrap();
+        assert_eq!(sum.elements()[0], -1.0);
+        assert_eq!(a.elements()[0], 1.0);
+
+        b.elements_mut()[0] = f32::INFINITY;
+        b.elements_mut()[1] = f32::NAN;
+        assert_eq!(a.mul(&b).unwrap_err().to_string(), "value out of range: overflow");
+        b.elements_mut().swap(0, 1);
+        assert_eq!(a.sub(&b).unwrap_err().to_string(), "value out of range: NaN");
+    }
+}

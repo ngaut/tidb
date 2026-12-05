@@ -178,3 +178,44 @@ fn enum_set_preserve_raw_bytes_header_identity_and_explicit_copy() {
     assert!(!set_copy.name().backing_ptr_eq(one.name()));
     assert_eq!(set_copy.name_bytes(), one.name_bytes());
 }
+
+#[test]
+fn enum_binary_name_checks_every_byte_and_only_trims_pad_spaces() {
+    for len in [0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64] {
+        let name = vec![0xff; len];
+        let mut elements = Vec::new();
+        for i in 0..len {
+            let mut other = name.clone();
+            other[i] = 0;
+            elements.push(other);
+        }
+        let mut padded = name.clone();
+        padded.push(b' ');
+        elements.extend([padded, name.clone()]);
+        for (co, expected) in [
+            (Collation::Utf8Mb4Bin, len + 1),
+            (Collation::Binary, len + 2),
+        ] {
+            let item = parse_enum(&elements, &name, co).unwrap();
+            assert_eq!(item.value(), expected as u64);
+            assert_eq!(item.name_bytes(), elements[expected - 1]);
+        }
+    }
+}
+
+#[test]
+fn set_deduplicates_collation_keys_and_joins_in_declaration_order() {
+    let elements = ["B", "b", "a", "C", "d", "e", "f"];
+    for names in ["C,b,A,b", "b,a,b,c,B,A", "a,c,B"] {
+        let set = parse_set(&elements, names, Collation::Utf8Mb4GeneralCi).unwrap();
+        assert_eq!(set.value(), 0b1101);
+        assert_eq!(set.name_bytes(), b"B,a,C");
+    }
+    let mut elements = ["other"; 64];
+    elements[0] = "low";
+    elements[63] = "high";
+    let both = parse_set_value(&elements, (1 << 63) | 1).unwrap();
+    assert_eq!(both.name_bytes(), b"low,high");
+    let last = parse_set_value(&elements, 1 << 63).unwrap();
+    assert_eq!(last.name_bytes(), b"high");
+}

@@ -950,11 +950,17 @@ pub fn set_sys_var(name: &str, value: &str) {
 /// indexed by registry position so a read needs no second string probe.
 #[must_use]
 pub fn sys_var_index_lookup(name: &str) -> Option<usize> {
+    let builtins = sys_var_index();
+    if let Some(&index) = builtins.get(name) {
+        return Some(index);
+    }
     let lowered = lowered_if_needed(name);
-    sys_var_index()
-        .get(lowered.as_ref())
-        .copied()
-        .or_else(|| dynamic_sys_vars().names.get(lowered.as_ref()).copied())
+    if let std::borrow::Cow::Owned(key) = &lowered {
+        if let Some(&index) = builtins.get(key.as_str()) {
+            return Some(index);
+        }
+    }
+    dynamic_sys_vars().names.get(lowered.as_ref()).copied()
 }
 
 /// The registry index of one `&'static` variable name, resolved on first use.
@@ -989,48 +995,13 @@ impl StaticSysVarIndex {
     }
 }
 
-/// The registry's names are unique (the sortedness test rejects duplicates),
-/// so a hash table keyed by the entry's own name answers exactly what the old
-/// binary search answered -- just without the per-probe comparisons.
-#[derive(Default)]
-struct SysVarFnvHasher(u64);
+type SysVarIndex = HashMap<&'static str, usize, foldhash::fast::RandomState>;
 
-impl std::hash::Hasher for SysVarFnvHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = if self.0 == 0 { 0xcbf29ce484222325 } else { self.0 };
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        self.0 = h;
-    }
-}
-
-#[derive(Default)]
-struct SysVarBuildHasher;
-
-impl std::hash::BuildHasher for SysVarBuildHasher {
-    type Hasher = SysVarFnvHasher;
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        SysVarFnvHasher(0xcbf29ce484222325)
-    }
-}
-
-fn sys_var_index() -> &'static std::collections::HashMap<&'static str, usize, SysVarBuildHasher> {
-    static INDEX: std::sync::OnceLock<
-        std::collections::HashMap<&'static str, usize, SysVarBuildHasher>,
-    > = std::sync::OnceLock::new();
+/// Only built-in names are inserted. The registry's sortedness test checks uniqueness.
+fn sys_var_index() -> &'static SysVarIndex {
+    static INDEX: OnceLock<SysVarIndex> = OnceLock::new();
     INDEX.get_or_init(|| {
-        let mut map = std::collections::HashMap::with_capacity_and_hasher(
-            SYS_VARS.len() * 2,
-            SysVarBuildHasher,
-        );
+        let mut map = SysVarIndex::with_capacity_and_hasher(SYS_VARS.len() * 2, Default::default());
         for (index, definition) in SYS_VARS.iter().enumerate() {
             map.insert(definition.name, index);
         }
