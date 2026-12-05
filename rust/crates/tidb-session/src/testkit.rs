@@ -507,6 +507,81 @@ impl TestKit {
             .update_table_replica_info(physical_id, available)
             .unwrap_or_else(|error| panic!("UpdateTableReplicaInfo({physical_id}): {error:?}"));
     }
+
+    /// Go `testkit.LoadTableStats(fileName, dom)`: decodes a TiDB JSON stats
+    /// dump (`handle.LoadStatsFromJSON`) into the session's mock-store
+    /// `StatsHandle` and refreshes the stats cache.
+    pub fn load_table_stats_from_json(&mut self, path: impl AsRef<std::path::Path>) {
+        let path = path.as_ref().to_path_buf();
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|error| panic!("read stats fixture {}: {error}", path.display()));
+        self.load_table_stats_bytes(&path.display().to_string(), bytes);
+    }
+
+    /// Extracts `entry` from `zip_path` (e.g. `cbotest/testdata/stats.zip` or
+    /// `rule/testdata/stats.zip`) in memory via `unzip -p` and loads it into
+    /// the session's mock-store `StatsHandle`.
+    pub fn load_table_stats_from_zip(
+        &mut self,
+        zip_path: impl AsRef<std::path::Path>,
+        entry: &str,
+    ) {
+        let zip_path = zip_path.as_ref();
+        let output = std::process::Command::new("unzip")
+            .arg("-p")
+            .arg(zip_path)
+            .arg(entry)
+            .output()
+            .unwrap_or_else(|error| panic!("spawn unzip for {}: {error}", zip_path.display()));
+        assert!(
+            output.status.success(),
+            "unzip -p {} {} failed: {}",
+            zip_path.display(),
+            entry,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        self.load_table_stats_bytes(entry, output.stdout);
+    }
+
+    /// Loads raw TiDB JSON stats bytes via the session's `LOAD STATS` client
+    /// transfer seam and updates the domain stats cache.
+    pub fn load_table_stats_bytes(&mut self, label: &str, bytes: Vec<u8>) {
+        let payload = std::sync::Arc::new(bytes);
+        self.session
+            .set_client_local_file_reader(std::sync::Arc::new(move |_| Ok((*payload).clone())));
+        let escaped = label.replace('\'', "''");
+        self.must_exec(&format!("load stats '{escaped}'"));
+        self.session.update_stats_cache().unwrap_or_else(|error| {
+            panic!("update_stats_cache after LOAD STATS {label}: {error:?}")
+        });
+    }
+
+    /// Go `statstestutil.HandleNextDDLEventWithTxn(dom.StatsHandle())`.
+    pub fn handle_next_ddl_event_with_txn(&mut self) {
+        self.session.handle_ddl_events_for_test();
+    }
+
+    /// Go `tk.MustExec("flush stats_delta *.*")` + `dom.StatsHandle().Update(ctx, is)`.
+    pub fn flush_stats_delta_and_update(&mut self) {
+        self.must_exec("flush stats_delta *.*");
+        self.session
+            .update_stats_cache()
+            .unwrap_or_else(|error| panic!("update_stats_cache after flush stats_delta: {error:?}"));
+    }
+
+    /// Go `dom.StatsHandle().SetLeaseForTest(lease)`: sets the domain's stats
+    /// lease duration on the mock store.
+    pub fn set_stats_lease_for_test(&mut self, lease: std::time::Duration) {
+        crate::domain::mock_store::domain_of(&self.session)
+            .expect("a mock-store session")
+            .factory()
+            .set_stats_lease(lease);
+    }
+
+    /// Shorthand for `tk.must_query("explain format = 'plan_tree' <sql>")`.
+    pub fn must_query_plan_tree(&mut self, sql: &str) -> TkResult {
+        self.must_query(&format!("explain format = 'plan_tree' {sql}"))
+    }
 }
 
 /// Go `testkit.Result`: a query's rows rendered as Go's
@@ -907,4 +982,41 @@ pub fn integrationtest_stats_fixture(name: &str) -> std::path::PathBuf {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/integrationtest");
     ensure_stats_fixtures_unzipped(&dir);
     dir.join("s").join(name)
+}
+
+
+/// Go `testkit.RunTestUnderCascades` (`pkg/testkit/mockstore.go:79`): runs
+/// `f` with `cascades = "off"` by default (matching Go master), or `"on"` when
+/// `TIDB_TEST_CASCADES=on` is set in the environment.
+pub fn run_test_under_cascades(caller: &str, f: impl Fn(&mut TestKit, &str, &str)) {
+    let cascades = if std::env::var("TIDB_TEST_CASCADES")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("on"))
+    {
+        "on"
+    } else {
+        "off"
+    };
+    let mut tk = TestKit::new();
+    tk.must_exec(&format!("set @@tidb_enable_cascades_planner = {cascades}"));
+    f(&mut tk, cascades, caller);
+}
+
+/// Go `testkit.RunTestUnderCascades(t, f, mockstore.WithMockTiFlash(nodes))`.
+pub fn run_test_under_cascades_with_tiflash(
+    caller: &str,
+    tiflash_nodes: usize,
+    f: impl Fn(&mut TestKit, &str, &str),
+) {
+    let cascades = if std::env::var("TIDB_TEST_CASCADES")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("on"))
+    {
+        "on"
+    } else {
+        "off"
+    };
+    let mut tk = TestKit::new_with_mock_tiflash(tiflash_nodes);
+    tk.must_exec(&format!("set @@tidb_enable_cascades_planner = {cascades}"));
+    f(&mut tk, cascades, caller);
 }

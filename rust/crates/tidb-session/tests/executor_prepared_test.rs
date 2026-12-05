@@ -24,15 +24,9 @@ const PREPARE_SUITE_OUT: &str = include_str!("../../../../pkg/executor/testdata/
 
 /// Go `prepareMergeSuiteData.LoadTestCases(t, &input, &output)` for `name`.
 fn load_test_cases(name: &str) -> (Vec<Value>, Vec<Value>) {
-    let cases = |text: &str, key: &str| -> Vec<Value> {
-        let suites: Vec<Value> = serde_json::from_str(text).expect("prepare suite json");
-        suites
-            .into_iter()
-            .find(|suite| suite.get("name").or_else(|| suite.get("Name")).and_then(Value::as_str) == Some(name))
-            .and_then(|suite| suite.get(key).and_then(Value::as_array).cloned())
-            .unwrap_or_else(|| panic!("no {name} cases"))
-    };
-    (cases(PREPARE_SUITE_IN, "cases"), cases(PREPARE_SUITE_OUT, "Cases"))
+    let suite = tidb_testdata::TestData::from_strs(PREPARE_SUITE_IN, PREPARE_SUITE_OUT, None)
+        .expect("prepare suite json");
+    suite.load_cases_by_name(name, "off")
 }
 
 fn strings(value: &Value) -> Vec<String> {

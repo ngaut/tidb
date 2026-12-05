@@ -2838,6 +2838,7 @@ impl Session {
     }
 
     pub fn run(&mut self, sql: &str) -> Result<StmtResult, DriverError> {
+        let _original_sql_guard = tidb_planner::optimize::CurrentOriginalSqlGuard::enter(sql);
         Ok(match self.run_with_columns(sql)? {
             StmtOutput::Rows { rows, .. } => StmtResult::Rows(rows),
             StmtOutput::Affected(count) => StmtResult::Affected(count),

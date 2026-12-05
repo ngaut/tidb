@@ -883,7 +883,7 @@ impl Preprocessor<'_> {
     /// Go `checkSchemaReadOnly` (bf712cf67f6): a read-only database refuses
     /// the write unless the session may write it (an explicit replica-writer
     /// grant or a trusted operation's scoped bypass).
-    fn check_schema_read_only(&mut self, db: String) {
+    fn check_schema_read_only(&mut self, mut db: String) {
         if self.err.is_some() {
             return;
         }
@@ -891,7 +891,12 @@ impl Preprocessor<'_> {
             self.err = Some(PlanError::from(
                 tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[db.into()]),
             ));
+            return;
         }
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/planner/core/afterCheckSchemaReadOnlyWithoutMDL",
+            &mut db,
+        );
     }
 }
 

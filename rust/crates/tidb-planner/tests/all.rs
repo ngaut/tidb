@@ -41,6 +41,7 @@ mod logicalop_window_frame_handlecols_identity_source;
 mod physicalop_final_mode_agg_split_source;
 mod physicalop_memory_trace_clone_stream_count_source;
 mod planner_util_path_compare_lengths_source;
+mod m1_harness_test;
 mod primitives;
 mod redact_explain_limit_redaction_source;
 mod row_count_estimator_source;

@@ -7709,6 +7709,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-jemalloc",
  "tidb-mysql",
+ "tidb-testdata",
 ]
 
 [[package]]
@@ -9265,7 +9266,9 @@ dependencies = [
  "tidb-table",
  "tidb-tablecodec",
  "tidb-terror",
+ "tidb-testdata",
  "tidb-texttree",
+ "tidb-topsql",
  "tidb-tracing",
  "tidb-util",
  "tidb-vardef",
@@ -9293,6 +9296,7 @@ dependencies = [
  "tidb-ranger",
  "tidb-stats",
  "tidb-tablecodec",
+ "tidb-testdata",
  "tidb-vardef",
  "tidb-variable",
 ]
@@ -10607,6 +10611,7 @@ dependencies = [
  "tidb-temptable",
  "tidb-terror",
  "tidb-test-isolation",
+ "tidb-testdata",
  "tidb-tiflashcompute",
  "tidb-tikvutil",
  "tidb-timer",
@@ -11861,6 +11866,17 @@ dependencies = [
 name = "tidb-test-isolation"
 version = "0.0.0"
 dependencies = [
+ "tidb-jemalloc",
+]
+
+[[package]]
+name = "tidb-testdata"
+version = "0.0.0"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tidb-jemalloc",
 ]
 

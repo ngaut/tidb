@@ -45,6 +45,43 @@ use tidb_planner_core_operator_logicalop::LogicalPlan;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_sessionctx::StmtContext;
 
+
+std::thread_local! {
+    static CURRENT_ORIGINAL_SQL: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Scoped carrier of the current statement's original SQL text (Go
+/// `node.Node.OriginalText()`), read by planner failpoints such as
+/// `checkOptimizeCountOne`, `mockHighLoadForOptimize`, and
+/// `failIfAlternativeLogicalPlanRoundTriggered`.
+pub struct CurrentOriginalSqlGuard {
+    _private: (),
+}
+
+impl CurrentOriginalSqlGuard {
+    /// Pushes `sql` as the current statement's original SQL text until the
+    /// returned guard drops.
+    #[must_use]
+    pub fn enter(sql: &str) -> Self {
+        CURRENT_ORIGINAL_SQL.with(|stack| stack.borrow_mut().push(sql.to_owned()));
+        Self { _private: () }
+    }
+}
+
+impl Drop for CurrentOriginalSqlGuard {
+    fn drop(&mut self) {
+        CURRENT_ORIGINAL_SQL.with(|stack| {
+            let _ = stack.borrow_mut().pop();
+        });
+    }
+}
+
+fn current_original_sql() -> String {
+    CURRENT_ORIGINAL_SQL.with(|stack| stack.borrow().last().cloned().unwrap_or_default())
+}
+
+static CHECK_OPTIMIZE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The statement's rounds as Go's `optimize` runs them.
 pub trait LogicalPlanRounds {
     /// One build of the statement's plan under `ctx` with Go `adjustFlag`
@@ -237,6 +274,20 @@ pub fn optimize(
     ctx: &StmtContext,
     rounds: &mut dyn LogicalPlanRounds,
 ) -> Result<(LogicalPlan, PhysicalPlan), PlanError> {
+    if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/planner/checkOptimizeCountOne") {
+        if let Some(test_sql) = val.as_string() {
+            if test_sql == current_original_sql() {
+                let cnt = CHECK_OPTIMIZE_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+                if cnt > 1 {
+                    return Err(PlanError::internal("gofail wrong optimizerCnt error"));
+                }
+            }
+        }
+    }
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/planner/mockHighLoadForOptimize").is_some() {
+        let orig = current_original_sql();
+        let _ = tidb_topsql::mock_high_cpu_load(&orig, &["select"], 10);
+    }
     if !ctx.enable_alternative_logical_plans() {
         return rounds
             .build_and_optimize(ctx, |flag| flag)
@@ -275,6 +326,16 @@ pub fn optimize(
     let mut last_alt_round_err = None;
     for alternative in enabled_rounds {
         ctx.restore_logical_plan_build_ctx(&initial_logical_plan_ctx);
+        if let Some(val) = tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/planner/failIfAlternativeLogicalPlanRoundTriggered",
+        ) {
+            if let Some(test_round_and_sql) = val.as_string() {
+                let current_sql = current_original_sql();
+                if test_round_and_sql == format!("{}:{current_sql}", alternative.name) {
+                    return Err(PlanError::internal("unexpected alternative logical plan round"));
+                }
+            }
+        }
         ctx.reset_alternative_logical_plan_marks();
         rounds.restore_round_start();
         let (round_ctx, cleanup) = (alternative.setup)(ctx);
@@ -717,6 +778,12 @@ pub fn build_logical_plan(
     query: &tidb_ast::QueryStmt,
     building_view: Option<(&str, &str)>,
 ) -> Result<(LogicalPlan, Option<LogicalPlan>, u64, Vec<VisitInfo>), PlanError> {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/planner/mockRandomPlanID").is_some() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.subsec_nanos());
+        parts.plan_ids.store((nanos % 1000) as i32);
+    }
     let ctx = parts.ctx;
     parts.build(Some(query), building_view, |builder| {
         let node = tidb_resolve::NodeW::new(query.clone());

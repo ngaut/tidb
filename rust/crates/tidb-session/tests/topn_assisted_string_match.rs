@@ -57,21 +57,7 @@ fn rows(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
     }
 }
 
-fn fixture_cases<'a>(fixture: &'a Value, section_name: &str, key: &str) -> &'a [Value] {
-    fixture
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|section| {
-            section["name"].as_str() == Some(section_name)
-                || section["Name"].as_str() == Some(section_name)
-        })
-        .unwrap_or_else(|| panic!("missing Go fixture section {section_name}"))[key]
-        .as_array()
-        .unwrap()
-}
-
-fn run_collation_column_fixture(input: &Value, output: &Value) {
+fn run_collation_column_fixture(suite: &tidb_testdata::TestData) {
     let mut session = Session::new();
     set_new_collation_enabled_for_test(true);
     for sql in [
@@ -83,8 +69,8 @@ fn run_collation_column_fixture(input: &Value, output: &Value) {
     ] {
         session.run(sql).unwrap();
     }
-    let inputs = fixture_cases(input, "TestCollationColumnEstimate", "cases");
-    let outputs = fixture_cases(output, "TestCollationColumnEstimate", "Cases");
+    let (inputs, outputs): (Vec<Value>, Vec<Value>) =
+        suite.load_cases_by_name("TestCollationColumnEstimate", "off");
     assert_eq!(inputs.len(), 3);
     assert_eq!(inputs.len(), outputs.len());
     for (sql, expected) in inputs.iter().zip(outputs) {
@@ -101,7 +87,7 @@ fn run_collation_column_fixture(input: &Value, output: &Value) {
     }
 }
 
-fn run_topn_fixture(enabled: bool, input: &Value, output: &Value) {
+fn run_topn_fixture(enabled: bool, suite: &tidb_testdata::TestData) {
     // Go sets the mode after `CreateMockStoreAndDomain`, whose bootstrap
     // (`initGlobalVarFromSystemDB`) sets it from the store.
     let mut session = Session::new();
@@ -152,8 +138,8 @@ fn run_topn_fixture(enabled: bool, input: &Value, output: &Value) {
     } else {
         "TestTopNAssistedEstimationWithoutNewCollation"
     };
-    let input_cases = fixture_cases(input, section_name, "cases");
-    let output_cases = fixture_cases(output, section_name, "Cases");
+    let (input_cases, output_cases): (Vec<Value>, Vec<Value>) =
+        suite.load_cases_by_name(section_name, "off");
     assert_eq!(input_cases.len(), 28);
     assert_eq!(output_cases.len(), input_cases.len());
 
@@ -199,12 +185,11 @@ fn run_topn_fixture(enabled: bool, input: &Value, output: &Value) {
 #[test]
 fn topn_assisted_string_match_estimates_match_go_in_both_collation_modes() {
     let _restore = RestoreCollationMode(new_collation_enabled());
-    let input: Value = serde_json::from_str(GO_INPUT).unwrap();
-    let output: Value = serde_json::from_str(GO_OUTPUT).unwrap();
+    let suite = tidb_testdata::TestData::from_strs(GO_INPUT, GO_OUTPUT, None).unwrap();
 
-    run_topn_fixture(false, &input, &output);
-    run_topn_fixture(true, &input, &output);
-    run_collation_column_fixture(&input, &output);
+    run_topn_fixture(false, &suite);
+    run_topn_fixture(true, &suite);
+    run_collation_column_fixture(&suite);
 }
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
