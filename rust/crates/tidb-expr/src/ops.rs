@@ -79,9 +79,12 @@ pub(crate) fn eval_unary(
             }
             Not | NotKeyword => unreachable!("handled above"),
         },
-        Datum::Decimal(d) => match op {
+        Datum::Decimal(mut d) => match op {
             Plus => Ok(Datum::Decimal(d)),
-            Minus => Ok(Datum::Decimal(d.negate())),
+            Minus => {
+                d.negate_in_place();
+                Ok(Datum::Decimal(d))
+            }
             // `~x` rounds to the nearest integer first (ties away from zero),
             // then flips the bits exactly like the `Int` case.
             BitNeg => Ok(Datum::UInt(!(decimal_bit_operand(&d, ctx)? as u64))),
@@ -140,13 +143,16 @@ pub(crate) fn eval_unary(
         Datum::Null => unreachable!("handled above"),
         Datum::MinNotNull | Datum::MaxValue => unreachable!("rejected above"),
         other => {
-            let decimal = other
+            let mut decimal = other
                 .to_decimal()
                 .map_err(|_| EvalError::Unsupported("numeric unary operand"))?
                 .value;
             match op {
                 Plus => Ok(Datum::Decimal(decimal)),
-                Minus => Ok(Datum::Decimal(decimal.negate())),
+                Minus => {
+                    decimal.negate_in_place();
+                    Ok(Datum::Decimal(decimal))
+                }
                 BitNeg => decimal
                     .round_to_i64()
                     .map(|i| Datum::UInt(!(i as u64)))

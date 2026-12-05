@@ -442,34 +442,25 @@ impl Time {
     }
 
     /// Returns TiDB's numeric DATE/DATETIME representation.
+    #[inline]
     pub fn to_number(self) -> Decimal {
         if self.is_zero() {
             return Decimal::from_int(0);
         }
-        let mut text = if self.kind == TimeType::Date {
-            format!(
-                "{:04}{:02}{:02}",
-                self.core.year(),
-                self.core.month(),
-                self.core.day()
-            )
-        } else {
-            format!(
-                "{:04}{:02}{:02}{:02}{:02}{:02}",
-                self.core.year(),
-                self.core.month(),
-                self.core.day(),
-                self.core.hour(),
-                self.core.minute(),
-                self.core.second()
-            )
-        };
-        if self.kind != TimeType::Date && self.fsp > 0 {
-            let fraction = format!("{:06}", self.core.microsecond());
-            text.push('.');
-            text.push_str(&fraction[..usize::from(self.fsp)]);
+        let t = self.core;
+        let date = t.year() as u64 * 10_000 + u64::from(t.month()) * 100 + u64::from(t.day());
+        if self.kind == TimeType::Date {
+            return Decimal::from_temporal(date, 8, 0, 0, false);
         }
-        Decimal::from_literal(&text)
+        let clock =
+            u64::from(t.hour()) * 10_000 + u64::from(t.minute()) * 100 + u64::from(t.second());
+        Decimal::from_temporal(
+            date * 1_000_000 + clock,
+            14,
+            t.microsecond(),
+            u32::from(self.fsp),
+            false,
+        )
     }
 
     /// Converts DATE/DATETIME/TIMESTAMP clock fields to a MySQL duration.
@@ -488,6 +479,7 @@ impl Time {
     }
 
     /// Rounds fractional seconds with TiDB's half-up rule.
+    #[inline]
     pub fn round_frac<TZ: TimeZone>(self, fsp: i64, timezone: &TZ) -> Result<Self, TimeError> {
         if self.kind == TimeType::Date || self.is_zero() {
             return Ok(self);
@@ -496,6 +488,10 @@ impl Time {
         if fsp == self.fsp {
             return Ok(self);
         }
+        self.round_clock(fsp, timezone)
+    }
+
+    fn round_clock<TZ: TimeZone>(self, fsp: u8, timezone: &TZ) -> Result<Self, TimeError> {
         let quantum = 10_i64.pow(u32::from(6 - fsp));
         let microsecond = i64::from(self.core.microsecond());
         let rounded = ((microsecond + quantum / 2) / quantum) * quantum;
@@ -570,23 +566,16 @@ impl Time {
 
     /// Formats this value with TiDB's MySQL `DATE_FORMAT` conversion rules.
     pub fn date_format(self, layout: &str) -> Result<String, TimeError> {
-        let mut output = String::with_capacity(layout.len());
+        let mut output = format_buffer(layout);
         self.append_date_format(layout, &mut output)?;
         Ok(output)
     }
 
     /// Appends MySQL `DATE_FORMAT` text to a reusable buffer.
     pub fn append_date_format(self, mut layout: &str, output: &mut String) -> Result<(), TimeError> {
-        while let Some(percent) = layout.find('%') {
-            output.push_str(&layout[..percent]);
-            layout = &layout[percent + 1..];
-            let Some(conversion) = layout.chars().next() else {
-                break;
-            };
-            self.push_date_format(conversion, output)?;
-            layout = &layout[conversion.len_utf8()..];
+        while let Some(code) = next_format_code(&mut layout, output) {
+            self.push_date_format(code, output)?;
         }
-        output.push_str(layout);
         Ok(())
     }
 
@@ -772,6 +761,33 @@ impl Time {
             fsp,
         )
     }
+}
+
+#[inline]
+pub(crate) fn format_buffer(layout: &str) -> String {
+    // A single directive can expand to a full month name or clock with AM/PM.
+    String::with_capacity(match layout.as_bytes() {
+        [b'%'] => 0,
+        [b'%', ..] => layout.len().max(11),
+        _ => layout.len(),
+    })
+}
+
+/// Appends literal text and consumes one directive, including a Unicode code.
+#[inline]
+pub(crate) fn next_format_code(layout: &mut &str, output: &mut String) -> Option<char> {
+    if !layout.starts_with('%') {
+        let Some(percent) = layout.find('%') else {
+            output.push_str(layout);
+            return None;
+        };
+        output.push_str(&layout[..percent]);
+        *layout = &layout[percent..];
+    }
+    let rest = &layout[1..];
+    let code = rest.chars().next()?;
+    *layout = &rest[code.len_utf8()..];
+    Some(code)
 }
 
 pub(crate) fn push_time_number(output: &mut String, value: i32, width: usize) {
@@ -1312,6 +1328,14 @@ mod tests {
             0,
         )
         .unwrap();
+        for (layout, expected) in [("%", ""), ("%%", "%"), ("%日", "日")] {
+            assert_eq!(invalid_month.date_format(layout).unwrap(), expected);
+            let duration = crate::MySqlDuration::from_raw_parts(0, 0);
+            assert_eq!(duration.duration_format(layout), expected);
+        }
+        let mut output = "prefix".to_owned();
+        invalid_month.append_date_format("日%%%%%", &mut output).unwrap();
+        assert_eq!(output, "prefix日%%");
         assert_eq!(invalid_month.date_format("%b"), Err(TimeError::InvalidDate));
         assert_eq!(invalid_month.date_format("%M"), Err(TimeError::InvalidDate));
         assert_eq!(invalid_month.date_format("trailing%").unwrap(), "trailing");

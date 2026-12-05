@@ -14,82 +14,275 @@
 
 use std::cmp::Ordering;
 use std::ops::Deref;
+use std::sync::Arc;
 
 use crate::MyDecimal;
+use crate::mydecimal::{RoundMode, COEFFICIENT_CAPACITY};
 use num_bigint::BigUint;
 use num_integer::Integer;
 use smallvec::SmallVec;
 
-// SmallVec's union feature leaves room for 32 inline digits without
-// increasing the size of Decimal. Wider coefficients still spill.
-pub(crate) const INLINE_DECIMAL_DIGITS: usize = 32;
+// Five complete base-1e9 words fit in the value without growing Decimal.
+pub(crate) const INLINE_DECIMAL_DIGITS: usize = 45;
 
-/// The unsigned coefficient behind [`Decimal`]. Go's `MyDecimal` keeps its
-/// base-1e9 words in the value itself, so ordinary chunk reads and datum
-/// copies do not allocate. Keeping the common coefficient size inline gives
-/// this value layer the same property while the `SmallVec` spill path retains
-/// the complete DECIMAL precision range.
+// DecimalMul caps digitsFrac at notFixedDec but keeps the whole last word.
+const PRODUCT_SCALE: usize = CODEC_MAX_DECIMAL_SCALE as usize + 1;
+
+const PRODUCT_WORD_SCALE: usize = PRODUCT_SCALE.div_ceil(DIGITS_PER_WORD) * DIGITS_PER_WORD;
+
+/// Recover active low digits beyond Go's digitsFrac when unpacking a product.
+pub(crate) fn product_tail(integer: usize, fraction: usize, words: &[i32]) -> u8 {
+    if !(PRODUCT_SCALE..PRODUCT_WORD_SCALE).contains(&fraction) {
+        return 0;
+    }
+    let last = digits_to_words(integer) + digits_to_words(fraction) - 1;
+    let mut tail = PRODUCT_WORD_SCALE - fraction;
+    let mut word = words[last];
+    while tail > 0 && word % 10 == 0 {
+        tail -= 1;
+        word /= 10;
+    }
+    tail as u8
+}
+
+/// A fixed-width inline buffer makes cloning a short decimal a fixed-size
+/// copy. Align the digits at the units end for word-at-a-time arithmetic.
 #[derive(Clone, Debug)]
-struct DecimalDigits(SmallVec<[u8; INLINE_DECIMAL_DIGITS]>);
+enum DecimalDigits {
+    Inline {
+        data: [u8; INLINE_DECIMAL_DIGITS],
+        len: u8,
+    },
+    // Value operations can copy a wide coefficient without allocating again.
+    Wide(Arc<[u8]>),
+}
+
+/// Number of digits through the last nonzero digit, including leading zeroes.
+#[inline]
+fn significant_digits(mut digits: &[u8]) -> usize {
+    if digits.last().is_some_and(|&digit| digit != b'0') {
+        return digits.len();
+    }
+    while let Some((prefix, word)) = digits.split_last_chunk::<8>() {
+        let nonzero = u64::from_le_bytes(*word) ^ u64::from_le_bytes(*b"00000000");
+        if nonzero != 0 {
+            // The last ASCII digit occupies the most significant byte.
+            return digits.len() - nonzero.leading_zeros() as usize / 8;
+        }
+        digits = prefix;
+    }
+    digits.iter().rposition(|&digit| digit != b'0').map_or(0, |i| i + 1)
+}
+
+// A carry propagates through each trailing nine.
+#[inline]
+fn last_non_nine(mut digits: &[u8]) -> Option<usize> {
+    if digits.last().is_some_and(|&d| d != b'9') {
+        return Some(digits.len() - 1);
+    }
+    while let Some((prefix, group)) = digits.split_last_chunk::<8>() {
+        let diff = u64::from_le_bytes(*group) ^ u64::from_le_bytes(*b"99999999");
+        if diff != 0 {
+            return Some(digits.len() - 1 - diff.leading_zeros() as usize / 8);
+        }
+        digits = prefix;
+    }
+    digits.iter().rposition(|&d| d != b'9')
+}
 
 impl DecimalDigits {
-    fn from_ascii(bytes: SmallVec<[u8; INLINE_DECIMAL_DIGITS]>) -> Self {
-        debug_assert!(bytes.iter().all(u8::is_ascii_digit));
-        Self(bytes)
+    #[inline]
+    fn zero(len: usize) -> Self {
+        if len <= INLINE_DECIMAL_DIGITS {
+            Self::Inline {
+                data: [b'0'; INLINE_DECIMAL_DIGITS],
+                len: len as u8,
+            }
+        } else {
+            Self::Wide(std::iter::repeat_n(b'0', len).collect())
+        }
+    }
+
+    #[inline]
+    fn from_slice(bytes: &[u8]) -> Self {
+        if bytes.len() > INLINE_DECIMAL_DIGITS {
+            return Self::Wide(bytes.into());
+        }
+        let mut data = [b'0'; INLINE_DECIMAL_DIGITS];
+        data[INLINE_DECIMAL_DIGITS - bytes.len()..].copy_from_slice(bytes);
+        Self::Inline {
+            data,
+            len: bytes.len() as u8,
+        }
+    }
+
+    #[inline]
+    fn from_padded_buffer(buffer: &[u8; COEFFICIENT_CAPACITY], mut len: usize, scale: u32) -> Self {
+        // MyDecimal includes a leading zero for a purely fractional value.
+        if scale > 0 && len == scale as usize + 1 && buffer[COEFFICIENT_CAPACITY - len] == b'0' {
+            len -= 1;
+        }
+        if len <= INLINE_DECIMAL_DIGITS {
+            Self::Inline {
+                data: *buffer.last_chunk().unwrap(),
+                len: len as u8,
+            }
+        } else {
+            Self::Wide(buffer[COEFFICIENT_CAPACITY - len..].into())
+        }
+    }
+
+    /// Copy an unchanged prefix into its final position, optionally followed
+    /// by the digit that received a carry. All other positions are zeros.
+    #[inline]
+    fn padded_prefix(prefix: &[u8], left: usize, carry: Option<u8>, len: usize) -> Self {
+        let mut digits = Self::zero(len);
+        let out = match &mut digits {
+            Self::Inline { data, .. } => &mut data[INLINE_DECIMAL_DIGITS - len..],
+            Self::Wide(data) => Arc::make_mut(data),
+        };
+        out[left..left + prefix.len()].copy_from_slice(prefix);
+        if let Some(digit) = carry {
+            out[left + prefix.len()] = digit;
+        }
+        digits
     }
 
     fn as_str(&self) -> &str {
         std::str::from_utf8(self.as_bytes()).expect("decimal coefficients are ASCII digits")
     }
 
+    #[inline]
     fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn insert(&mut self, index: usize, digit: char) {
-        debug_assert!(digit.is_ascii_digit());
-        self.0.insert(index, digit as u8);
-    }
-
-    fn remove(&mut self, index: usize) -> char {
-        char::from(self.0.remove(index))
-    }
-
-    fn push_str(&mut self, digits: &str) {
-        debug_assert!(digits.bytes().all(|digit| digit.is_ascii_digit()));
-        self.0.extend_from_slice(digits.as_bytes());
-    }
-
-    fn pop(&mut self) -> Option<char> {
-        self.0.pop().map(char::from)
-    }
-
-    fn unsigned_coefficient(&self) -> Option<u128> {
-        if self.0.len() < 20 {
-            // Every 19-digit unsigned decimal fits in u64.
-            let value = self.0.iter().fold(0_u64, |value, &digit| {
-                value * 10 + u64::from(digit - b'0')
-            });
-            Some(u128::from(value))
-        } else {
-            self.as_str().parse().ok()
+        match self {
+            Self::Inline { data, len } => &data[INLINE_DECIMAL_DIGITS - usize::from(*len)..],
+            Self::Wide(data) => data,
         }
     }
 
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Wide(data) => data.len(),
+        }
+    }
+
+    fn padded<const N: usize>(&self) -> [u8; N] {
+        let mut data = [b'0'; N];
+        data[N - self.len()..].copy_from_slice(self.as_bytes());
+        data
+    }
+
+    fn normalize(&mut self, scale: usize) {
+        let digits = self.as_bytes();
+        let min_len = scale.max(1);
+        let mut start = 0;
+        while digits.len() > start + min_len && digits[start] == b'0' {
+            start += 1;
+        }
+        let n = min_len.max(digits.len() - start);
+        if n == digits.len() {
+            return;
+        }
+        match self {
+            Self::Inline { len, .. } if n <= INLINE_DECIMAL_DIGITS => *len = n as u8,
+            Self::Wide(data) if start != 0 => {
+                *self = Self::from_slice(&data[start..]);
+            }
+            _ => {
+                *self = Self::padded_prefix(self.as_bytes(), n - self.len(), None, n);
+            }
+        }
+    }
+
+    #[inline]
+    fn unsigned_coefficient(&self) -> Option<u128> {
+        if let Self::Inline { data, len } = self {
+            let n = usize::from(*len);
+            let end = INLINE_DECIMAL_DIGITS;
+            if n <= DIGITS_PER_WORD {
+                return Some(
+                    crate::mydecimal::parse_decimal_group(&data[end - DIGITS_PER_WORD..]) as u128,
+                );
+            }
+            let low = parse_digit_pair(&data[end - 2 * DIGITS_PER_WORD..]);
+            if n <= 2 * DIGITS_PER_WORD {
+                return Some(low);
+            }
+            if n > 4 * DIGITS_PER_WORD {
+                return self.as_str().parse().ok();
+            }
+            let high =
+                parse_digit_pair(&data[end - 4 * DIGITS_PER_WORD..end - 2 * DIGITS_PER_WORD]);
+            return Some(high * 1_000_000_000_000_000_000 + low);
+        }
+        self.as_str().parse().ok()
+    }
+
+    #[inline]
+    fn compact(value: u64, scale: u8) -> Self {
+        const BASE: u64 = 1_000_000_000;
+        #[inline]
+        fn width(word: u32) -> u8 {
+            // For a nonzero base-1e9 word, the bit length times this
+            // approximation of log10(2) identifies the only possible
+            // decimal boundary. One comparison gives the exact length.
+            let k = (((u32::BITS - word.leading_zeros()) * 1233) >> 12) as usize;
+            k as u8 + u8::from(word >= CODEC_POWERS10[k] as u32)
+        }
+
+        let mut data = [b'0'; INLINE_DECIMAL_DIGITS];
+        let len = if value < 1_000 {
+            codec::write_word_digits(value as u32, data.last_chunk_mut().unwrap());
+            1 + u8::from(value >= 10) + u8::from(value >= 100)
+        } else if value < 10 * BASE {
+            // A quotient with one integer digit and one full fractional
+            // word is common. Avoid converting a second whole word.
+            let first = (value / BASE) as u8;
+            let word = (value % BASE) as u32;
+            data[INLINE_DECIMAL_DIGITS - DIGITS_PER_WORD - 1] += first;
+            codec::write_word_digits(word, data.last_chunk_mut().unwrap());
+            if first == 0 { width(word) } else { 10 }
+        } else {
+            codec::write_word_digits((value % BASE) as u32, data.last_chunk_mut().unwrap());
+            let high = value / BASE;
+            let end = INLINE_DECIMAL_DIGITS - DIGITS_PER_WORD;
+            codec::write_word_digits((high % BASE) as u32, data[..end].last_chunk_mut().unwrap());
+            if high < BASE {
+                9 + width(high as u32)
+            } else {
+                // u64::MAX leaves at most 18 above the two full words.
+                let hi = (high / BASE) as u8;
+                let tens = u8::from(hi >= 10);
+                data[end - DIGITS_PER_WORD - 2] += tens;
+                data[end - DIGITS_PER_WORD - 1] += hi - 10 * tens;
+                19 + tens
+            }
+        };
+        Self::Inline {
+            data,
+            len: len.max(scale),
+        }
+    }
+
+    #[inline]
     fn from_unsigned(value: u128) -> Self {
+        if let Ok(value) = u64::try_from(value) {
+            return Self::compact(value, 0);
+        }
         let mut buffer = itoa::Buffer::new();
-        Self::from_ascii(SmallVec::from_slice(buffer.format(value).as_bytes()))
+        Self::from_slice(buffer.format(value).as_bytes())
     }
 }
 
 impl From<String> for DecimalDigits {
     fn from(digits: String) -> Self {
         debug_assert!(digits.bytes().all(|digit| digit.is_ascii_digit()));
-        Self(SmallVec::from_vec(digits.into_bytes()))
+        if digits.len() > INLINE_DECIMAL_DIGITS {
+            Self::Wide(digits.as_bytes().into())
+        } else {
+            Self::from_slice(digits.as_bytes())
+        }
     }
 }
 
@@ -107,9 +300,9 @@ impl std::fmt::Display for DecimalDigits {
     }
 }
 
-/// A fixed-point decimal value: `(-1)^negative * digits * 10^-scale`, where
+/// A fixed-point decimal value: `(-1)^negative * digits * 10^-storage_scale`, where
 /// `digits` is an unsigned decimal digit string (no separators) at least
-/// `scale` characters long (left-padded with `0` so slicing off the
+/// `storage_scale` characters long (left-padded with `0` so slicing off the
 /// fractional part is always valid). Mirrors MySQL `DECIMAL`: the literal's
 /// own scale is preserved as written (`3.14` and `3.140` compare equal but
 /// render differently — `3.14`/`3.140`), and a numerically zero value always
@@ -126,6 +319,9 @@ impl std::fmt::Display for DecimalDigits {
 #[derive(Debug, Clone)]
 pub struct Decimal {
     negative: bool,
+    /// Width reserved for the integer part, in digits. Go doAdd counts
+    /// leading zero words even after coefficient normalization removes them.
+    integer_digits: u8,
     digits: DecimalDigits,
     /// Fractional digits visible through `Display`/SQL result formatting.
     /// This is MyDecimal's `resultFrac` equivalent.
@@ -133,8 +329,8 @@ pub struct Decimal {
     /// Fractional digits retained for later decimal arithmetic. Division in
     /// TiDB stores whole base-1e9 words here even when `scale` exposes fewer
     /// digits, so an aggregate can consume precision a scalar result does
-    /// not print. Normal literals and exact arithmetic keep this equal to
-    /// `scale`.
+    /// not print. A truncated product can store fewer digits than it
+    /// displays. Normal literals keep this equal to `scale`.
     storage_scale: u32,
     /// The DECLARED `DECIMAL(M, D)` shape this value was converted into for a
     /// column, or `None` when no column is involved (a literal, an expression
@@ -147,15 +343,20 @@ pub struct Decimal {
     /// `codec.EncodeDecimal` (`pkg/util/rowcodec/encoder.go`), and
     /// `MyDecimal.PrecisionAndFrac` keeps reporting the value's own natural
     /// shape regardless. Our `Datum::Decimal` is a newtype over this value, so
-    /// the pair rides here; every value-producing operation (parse, arithmetic,
-    /// rounding) goes through [`Decimal::new_with_storage`] and therefore
-    /// resets it to `None`, exactly as a fresh Go `Datum` starts at length 0.
+    /// the pair rides here. Value-producing operations reset it to `None`,
+    /// exactly as a fresh Go `Datum` starts at length 0.
     ///
     /// Storage bytes must use this shape, not the natural one: `11.99` written
     /// to a `DECIMAL(10, 4)` column is 7 payload bytes under `(10, 4)` and 3
     /// under its natural `(4, 2)`, and TiDB/TiCDC row checksums are computed
     /// over those bytes.
-    declared_shape: Option<(i64, i64)>,
+    declared_shape: (i64, i64),
+    // Keep the optional shape's flag with the other small fields.
+    // This frees one word of padding for digits without growing Decimal.
+    has_declared_shape: bool,
+    /// Low digits in the last active word beyond Go's digitsFrac. They
+    /// participate in arithmetic but are omitted by MyDecimal.ToString.
+    word_tail: u8,
 }
 
 /// Source `MyDecimal.ToInt`/`ToUint` non-fatal disposition.
@@ -188,8 +389,7 @@ impl Decimal {
     }
 
     /// Normalizes a value whose internal decimal payload may retain more
-    /// fraction digits than its SQL-visible result scale. `storage_scale`
-    /// must never be smaller than `scale`.
+    /// or fewer fractional digits than its SQL-visible result scale.
     fn new_with_storage(
         negative: bool,
         digits: impl Into<DecimalDigits>,
@@ -216,24 +416,30 @@ impl Decimal {
         preserve_zero_sign: bool,
     ) -> Self {
         let mut digits = digits.into();
-        debug_assert!(storage_scale >= scale);
-        // Left-pad `digits` to at least the storage scale, then strip any
-        // excess leading zeros back down to that same floor.
-        while (digits.len() as u32) < storage_scale {
-            digits.insert(0, '0');
-        }
-        let min_len = storage_scale.max(1) as usize;
-        while digits.len() > min_len && digits.as_bytes()[0] == b'0' {
-            digits.remove(0);
-        }
+        digits.normalize(storage_scale as usize);
         let negative =
             negative && (preserve_zero_sign || digits.as_bytes().iter().any(|&digit| digit != b'0'));
+        Self::from_scaled_digits(negative, digits, scale, storage_scale)
+    }
+
+    /// The caller has normalized the sign and padded the fractional digits.
+    #[inline]
+    fn from_scaled_digits(
+        negative: bool,
+        digits: DecimalDigits,
+        scale: u32,
+        storage_scale: u32,
+    ) -> Self {
         Decimal {
             negative,
+            integer_digits: (digits.len() - storage_scale as usize)
+                .min(CODEC_WORD_BUF_LEN * DIGITS_PER_WORD) as u8,
             digits,
             scale,
             storage_scale,
-            declared_shape: None,
+            declared_shape: (0, 0),
+            has_declared_shape: false,
+            word_tail: 0,
         }
     }
 
@@ -259,19 +465,53 @@ impl Decimal {
     }
 
     fn from_digit_parts(negative: bool, integer: &str, fraction: &str) -> Self {
+        let integer_digits = integer.len().min(CODEC_WORD_BUF_LEN * DIGITS_PER_WORD);
         let integer = integer.trim_start_matches('0');
-        let mut digits = SmallVec::with_capacity(integer.len() + fraction.len());
-        digits.extend_from_slice(integer.as_bytes());
-        digits.extend_from_slice(fraction.as_bytes());
-        if digits.is_empty() {
-            digits.push(b'0');
+        let len = integer.len() + fraction.len();
+        let scale = fraction.len() as u32;
+        let digits = if len > INLINE_DECIMAL_DIGITS && integer.is_empty() {
+            DecimalDigits::Wide(fraction.as_bytes().into())
+        } else if len > INLINE_DECIMAL_DIGITS && fraction.is_empty() {
+            DecimalDigits::Wide(integer.as_bytes().into())
+        } else if len <= COEFFICIENT_CAPACITY {
+            let mut buffer = [b'0'; COEFFICIENT_CAPACITY];
+            let (whole, frac) = buffer[COEFFICIENT_CAPACITY - len..].split_at_mut(integer.len());
+            whole.copy_from_slice(integer.as_bytes());
+            frac.copy_from_slice(fraction.as_bytes());
+            DecimalDigits::from_padded_buffer(&buffer, len.max(1), scale)
+        } else {
+            DecimalDigits::Wide(integer.bytes().chain(fraction.bytes()).collect())
+        };
+        let mut value = Self::from_scaled_digits(negative, digits, scale, scale);
+        if negative && integer.is_empty() && value.is_zero() {
+            value.negative = false;
         }
-        Self::new(negative, DecimalDigits::from_ascii(digits), fraction.len() as u32)
+        value.integer_digits = integer_digits as u8;
+        value
     }
 
     /// Builds an exact decimal from a signed base-10 coefficient and scale.
     /// This is used when a fixed-scale aggregate is finalized.
+    #[inline]
     pub fn from_scaled_i128(value: i128, scale: u32) -> Self {
+        if value == 0 && scale != 0 {
+            return Self::zero_with_storage(scale, scale);
+        }
+        let magnitude = value.unsigned_abs();
+        if magnitude <= u128::from(u64::MAX) {
+            let len = scale as usize;
+            let mut digits =
+                DecimalDigits::compact(magnitude as u64, len.min(INLINE_DECIMAL_DIGITS) as u8);
+            if len > INLINE_DECIMAL_DIGITS {
+                digits = DecimalDigits::padded_prefix(
+                    digits.as_bytes(),
+                    len - INLINE_DECIMAL_DIGITS,
+                    None,
+                    len,
+                );
+            }
+            return Self::from_scaled_digits(value < 0, digits, scale, scale);
+        }
         Decimal::new(
             value < 0,
             DecimalDigits::from_unsigned(value.unsigned_abs()),
@@ -279,24 +519,52 @@ impl Decimal {
         )
     }
 
+    /// Go parses a zero-padded temporal literal. Keep its integer width for
+    /// subsequent decimal arithmetic, even when the leading digits are zero.
+    pub(crate) fn from_temporal(
+        whole: u64,
+        width: u8,
+        micros: u32,
+        fsp: u32,
+        negative: bool,
+    ) -> Self {
+        let powers = &CODEC_POWERS10[..=6];
+        let scale = powers[fsp as usize];
+        // Synthetic CoreTime can hold seven digits. TiDB takes the first
+        // fsp digits of the formatted field, including in that case.
+        let micros = if micros >= 1_000_000 {
+            micros / 10
+        } else {
+            micros
+        };
+        let fraction = micros / powers[6 - fsp as usize] as u32;
+        let coefficient = i128::from(whole) * i128::from(scale) + i128::from(fraction);
+        let mut value =
+            Self::from_scaled_i128(if negative { -coefficient } else { coefficient }, fsp);
+        value.integer_digits = value.integer_digits.max(width);
+        value
+    }
+
     /// Converts the exact chunk-layout [`MyDecimal`] into the value-layer
     /// decimal without losing either its visible `resultFrac` or the hidden
     /// base-1e9 fraction digits retained for later arithmetic.
     #[must_use]
     pub fn from_my_decimal(value: &MyDecimal) -> Self {
-        let (negative, digits, storage_scale, result_scale) = value.to_decimal_parts();
-        let storage_scale = storage_scale.max(result_scale);
-        let digits: DecimalDigits = if storage_scale == value.digits_frac().max(0) as u32 {
-            DecimalDigits::from_ascii(digits)
-        } else {
-            pad_scale(
-                std::str::from_utf8(&digits).expect("MyDecimal coefficients are ASCII digits"),
-                value.digits_frac().max(0) as u32,
-                storage_scale,
-            )
-            .into()
-        };
-        Self::new_with_storage(negative, digits, result_scale, storage_scale)
+        let tail = value.product_tail();
+        let mut buffer = [b'0'; COEFFICIENT_CAPACITY];
+        let (negative, len, storage_scale, result_scale) = value
+            .with_fraction_tail(tail as i8)
+            .to_decimal_parts(&mut buffer);
+        let digits = DecimalDigits::from_padded_buffer(&buffer, len, storage_scale);
+        let mut result = Self::new_with_storage_preserving_zero_sign(
+            negative,
+            digits,
+            result_scale,
+            storage_scale,
+        );
+        result.integer_digits = value.integer_digits();
+        result.word_tail = tail;
+        result
     }
 
     /// Converts this value to Go's exact `MyDecimal` storage shape without
@@ -307,8 +575,9 @@ impl Decimal {
             self.digits.as_bytes(),
             self.storage_scale,
             self.scale,
-            false,
+            0,
         )
+        .map(|v| v.with_fraction_tail(-(self.word_tail as i8)))
     }
 
     /// Compares this datum to a decimal chunk cell after applying the target's
@@ -362,8 +631,9 @@ impl Decimal {
             self.digits.as_bytes(),
             self.storage_scale,
             self.scale,
-            true,
+            1,
         )
+        .map(|v| v.with_fraction_tail(-(self.word_tail as i8)))
     }
 
     /// Converts this value to the fixed `MyDecimal` cell used by Go's chunk
@@ -386,7 +656,7 @@ impl Decimal {
         let storage_scale = self.storage_scale as usize;
         debug_assert!(storage_scale <= text.len());
         if storage_scale > 0 {
-            // `from_decimal_parts(..., minimum_integer_digit = true)` gives
+            // `from_decimal_parts(..., minimum_integer_digits = 1)` gives
             // values below one a leading zero in Go's chunk cell. Preserve
             // that source shape before asking `MyDecimal.FromString` to
             // apply its fixed-word truncation.
@@ -507,8 +777,11 @@ impl Decimal {
             if exponent < i64::from(i32::MIN) / 2 {
                 return (Self::from_int(0), Some(DecimalParseError::Truncated));
             }
+            if exponent == 0 {
+                return (value, disposition);
+            }
             let (shifted, shift_warning) =
-                value.shift_mysql_with_word_limit(exponent as i32, word_limit);
+                value.shift_mysql_with_word_limit(exponent as i32, word_limit, true);
             value = shifted;
             if let Some(warning) = shift_warning {
                 disposition = Some(match warning {
@@ -527,16 +800,19 @@ impl Decimal {
 
     /// Promotes an integer to a decimal of scale 0, for mixed `int op decimal`
     /// arithmetic/comparison (MySQL's implicit promotion rule).
+    #[inline]
     pub fn from_int(i: i64) -> Self {
-        Decimal::new(i < 0, DecimalDigits::from_unsigned(u128::from(i.unsigned_abs())), 0)
+        // Every i64 magnitude fits in 19 digits and compact already normalizes it.
+        Self::from_scaled_digits(i < 0, DecimalDigits::compact(i.unsigned_abs(), 0), 0, 0)
     }
 
     /// Promotes an unsigned integer to a decimal of scale 0. This must not
     /// pass through `i64`: values above `i64::MAX` are ordinary MySQL
     /// `UNSIGNED` values and retain their full magnitude in decimal
     /// arithmetic and comparison.
+    #[inline]
     pub fn from_uint(i: u64) -> Self {
-        Decimal::new(false, DecimalDigits::from_unsigned(u128::from(i)), 0)
+        Self::from_scaled_digits(false, DecimalDigits::compact(i, 0), 0, 0)
     }
 
     /// Source `MyDecimal.FromFloat64`.
@@ -568,19 +844,94 @@ impl Decimal {
             }
         }
 
-        let mut magnitude = "0".to_owned();
-        for byte in bytes.iter().copied() {
-            magnitude = digit_add(&digit_mul(&magnitude, "256"), &u32::from(byte).to_string());
+        // Fixed-width Parquet arrays can have many leading zero bytes.
+        let mut bytes = &*bytes;
+        while let Some((head, rest)) = bytes.split_first_chunk::<8>() {
+            if *head != [0; 8] {
+                break;
+            }
+            bytes = rest;
         }
-        if magnitude.trim_start_matches('0').len() > CODEC_WORD_BUF_LEN * DIGITS_PER_WORD {
-            return (Self::from_int(0), Some(DecimalCodecWarning::Overflow));
+
+        // Read short coefficients directly. Even at the largest inline
+        // scale their integer and fractional parts fit the nine-word limit.
+        if bytes.len() <= 16 && scale <= INLINE_DECIMAL_DIGITS as i32 {
+            let frac = scale.max(0) as u8;
+            let digits = if bytes.len() <= 8 {
+                let value = bytes.iter().fold(0u64, |v, &b| (v << 8) | u64::from(b));
+                if value == 0 {
+                    return if frac == 0 {
+                        (Self::from_int(0), None)
+                    } else {
+                        (Self::zero_with_storage(frac.into(), frac.into()), None)
+                    };
+                }
+                DecimalDigits::compact(value, frac)
+            } else {
+                let mut buf = [0; 16];
+                buf[16 - bytes.len()..].copy_from_slice(bytes);
+                let mut digits = DecimalDigits::from_unsigned(u128::from_be_bytes(buf));
+                if let DecimalDigits::Inline { len, .. } = &mut digits {
+                    *len = (*len).max(frac);
+                }
+                digits
+            };
+            if scale < 0 {
+                let integer = Self::from_scaled_digits(negative, digits, 0, 0);
+                return integer.shift_mysql(scale.saturating_neg());
+            }
+            let scale = scale as u32;
+            return (Self::from_scaled_digits(negative, digits, scale, scale), None);
         }
-        let integer = Self::new(negative, magnitude, 0);
-        let (shifted, warning) = integer.shift_mysql(-scale);
-        if warning.is_some() {
+
+        // Accumulate the big-endian magnitude in base 10^9. Three bytes
+        // per step keep the carry below one decimal word.
+        const BASE: u64 = 1_000_000_000;
+        let mut words = [0u32; CODEC_WORD_BUF_LEN];
+        let mut used = 1;
+        for chunk in bytes.chunks(3) {
+            let mut carry = chunk.iter().fold(0u64, |v, &b| (v << 8) | u64::from(b));
+            for word in &mut words[..used] {
+                let v = (u64::from(*word) << (chunk.len() * 8)) + carry;
+                *word = (v % BASE) as u32;
+                carry = v / BASE;
+            }
+            if carry != 0 {
+                if used == words.len() {
+                    return (Self::from_int(0), Some(DecimalCodecWarning::Overflow));
+                }
+                words[used] = carry as u32;
+                used += 1;
+            }
+        }
+
+        const CAPACITY: usize = CODEC_WORD_BUF_LEN * DIGITS_PER_WORD;
+        let mut data = [b'0'; CAPACITY];
+        for (out, &word) in data.rchunks_exact_mut(DIGITS_PER_WORD).zip(&words[..used]) {
+            codec::write_word_digits(word, out.try_into().unwrap());
+        }
+        let len = (used - 1) * DIGITS_PER_WORD + words[used - 1].max(1).ilog10() as usize + 1;
+        // Shifting a scaled integer and restoring its trailing zeroes
+        // leaves its coefficient unchanged when both parts fit.
+        let frac = scale.max(0) as usize;
+        let available = CAPACITY - digits_to_words(len.saturating_sub(frac)) * DIGITS_PER_WORD;
+        if scale >= 0 && frac <= available {
+            let digits = DecimalDigits::from_slice(&data[CAPACITY - len.max(frac)..]);
+            let scale = scale as u32;
+            return (Self::from_scaled_digits(negative, digits, scale, scale), None);
+        }
+        let digits = DecimalDigits::from_slice(&data[CAPACITY - len..]);
+        let integer = Self::from_scaled_digits(negative, digits, 0, 0);
+        let (shifted, warning) = integer.shift_mysql(scale.saturating_neg());
+        if warning.is_some() || scale < 0 {
             return (shifted, warning);
         }
-        (shifted.truncate_to_scale(scale), None)
+        // Shift can discard trailing zeros without a warning. Restoring
+        // them still requires a fractional word in Go's bounded Round.
+        (
+            shifted.truncate_to_scale(available as i32),
+            Some(DecimalCodecWarning::Truncated),
+        )
     }
 
     /// Source `NewMaxOrMinDec`/`maxDecimal`.
@@ -588,7 +939,20 @@ impl Decimal {
         if precision == 0 {
             return Self::from_int(0);
         }
-        Self::new(negative, "9".repeat(precision as usize), frac)
+        let len = precision.max(frac) as usize;
+        if precision as usize == len && len <= CODEC_WORD_BUF_LEN * DIGITS_PER_WORD {
+            let digits =
+                DecimalDigits::from_slice(&[b'9'; CODEC_WORD_BUF_LEN * DIGITS_PER_WORD][..len]);
+            return Self::from_scaled_digits(negative, digits, frac, frac);
+        }
+        let mut digits = DecimalDigits::zero(len);
+        match &mut digits {
+            DecimalDigits::Inline { data, .. } => {
+                data[INLINE_DECIMAL_DIGITS - precision as usize..].fill(b'9')
+            }
+            DecimalDigits::Wide(data) => Arc::make_mut(data)[len - precision as usize..].fill(b'9'),
+        }
+        Self::from_scaled_digits(negative, digits, frac, frac)
     }
 
     /// Returns the number of fractional decimal digits preserved by this
@@ -644,7 +1008,7 @@ impl Decimal {
 
     #[cfg(test)]
     pub(crate) fn coefficient_is_inline(&self) -> bool {
-        !self.digits.0.spilled()
+        matches!(self.digits, DecimalDigits::Inline { .. })
     }
 
     /// Builds a value straight from coefficient parts for differential tests
@@ -681,13 +1045,18 @@ impl Decimal {
     /// `ret.SetLength(target.GetFlen()); ret.SetFrac(target.GetDecimal())`.
     #[must_use]
     pub fn with_declared_shape(mut self, flen: i64, decimal: i64) -> Self {
-        self.declared_shape = Some((flen, decimal));
+        self.declared_shape = (flen, decimal);
+        self.has_declared_shape = true;
         self
     }
 
     /// The declared column shape, or `None` for a value no column produced.
     pub const fn declared_shape(&self) -> Option<(i64, i64)> {
-        self.declared_shape
+        if self.has_declared_shape {
+            Some(self.declared_shape)
+        } else {
+            None
+        }
     }
 
     /// The `(precision, frac)` pair storage codecs must encode under.
@@ -698,10 +1067,7 @@ impl Decimal {
     /// same way. Callers pass this pair through unchanged so the fallback stays
     /// in the one place Go put it.
     pub const fn storage_shape(&self) -> (i64, i64) {
-        match self.declared_shape {
-            Some(shape) => shape,
-            None => (0, 0),
-        }
+        self.declared_shape
     }
 
     /// Source `MyDecimal.PrecisionAndFrac`.
@@ -710,10 +1076,13 @@ impl Decimal {
     /// at `DECIMAL(10, 4)` still reports `(4, 2)` for `11.99`, matching Go.
     /// Storage codecs want [`Decimal::storage_shape`] instead.
     pub fn precision_and_frac(&self) -> (i32, i32) {
-        let split = self.digits.len() - self.storage_scale as usize;
-        let integer_digits = self.digits[..split].trim_start_matches('0').len() as i32;
-        let fraction = self.storage_scale as i32;
-        ((integer_digits + fraction).max(1), fraction)
+        // Normalization removes excess leading integer zeroes, retaining one
+        // digit for scale-zero zero and all stored fractional places.
+        let tail = i32::from(self.word_tail);
+        (
+            (self.digits.len() as i32 - tail).max(1),
+            self.storage_scale as i32 - tail,
+        )
     }
 
     /// Source `MyDecimal.ToHashKey`: numerically equal decimals with different
@@ -721,13 +1090,9 @@ impl Decimal {
     pub fn to_hash_key(&self) -> Result<(Vec<u8>, Option<DecimalCodecWarning>), DecimalCodecError> {
         let (precision, significant_fraction) = self.hash_shape();
         let size = codec::checked_bin_size(precision, significant_fraction)?;
-        let mut key = vec![0; size + 1];
-        let warning = MyDecimalWords::from_decimal(self).write_bin(
-            precision,
-            significant_fraction,
-            &mut key[..size],
-        )?;
-        key[size] = significant_fraction as u8;
+        let mut key = Vec::with_capacity(size + 1);
+        let warning = self.append_bin(precision, significant_fraction, size, &mut key)?;
+        key.push(significant_fraction as u8);
         Ok((
             key,
             if warning == Some(DecimalCodecWarning::Truncated) {
@@ -745,38 +1110,98 @@ impl Decimal {
     }
 
     fn hash_shape(&self) -> (i32, i32) {
-        let split = self.digits.len() - self.storage_scale as usize;
-        let (integer, fraction) = self.digits.as_bytes().split_at(split);
-        let integer_digits = integer
-            .iter()
-            .position(|&digit| digit != b'0')
-            .map_or(0, |first| integer.len() - first) as i32;
-        let significant_fraction = fraction
-            .iter()
-            .rposition(|&digit| digit != b'0')
-            .map_or(0, |last| last + 1) as i32;
-        let precision = (integer_digits + significant_fraction).max(1);
-        (precision, significant_fraction)
+        let (precision, scale) = self.precision_and_frac();
+        let digits = self.digits.as_bytes();
+        if scale == 0 {
+            return (precision, scale);
+        }
+        let fraction = &digits[digits.len() - self.storage_scale as usize..];
+        let significant_fraction = significant_digits(fraction) as i32;
+        ((precision - scale + significant_fraction).max(1), significant_fraction)
     }
 
     /// Returns whether this value is numerically zero.
+    #[inline]
     pub fn is_zero(&self) -> bool {
-        self.digits.bytes().all(|b| b == b'0')
+        let digits = self.digits.as_bytes();
+        let Some((&first, rest)) = digits.split_first() else {
+            return true;
+        };
+        if first != b'0' || rest.last().is_some_and(|&digit| digit != b'0') {
+            return false;
+        }
+        if rest.len() < 8 {
+            return rest.iter().all(|&digit| digit == b'0');
+        }
+        const ZEROES: [u8; 32] = [b'0'; 32];
+        let (blocks, tail) = rest.as_chunks::<32>();
+        blocks.iter().all(|block| block == &ZEROES) && tail == &ZEROES[..tail.len()]
     }
 
-    /// Returns this value with its sign reversed, canonicalizing zero.
+    /// Go `DecimalNeg` copies the operand and preserves the sign of zero.
+    #[inline]
     pub fn negate(&self) -> Self {
-        Decimal::new_with_storage(
-            !self.negative,
-            self.digits.clone(),
-            self.scale,
-            self.storage_scale,
-        )
+        self.copy_with_sign(self.negative ^ !self.is_zero())
+    }
+
+    /// Applies `DecimalNeg` to an owned operand without copying its coefficient.
+    #[inline]
+    pub fn negate_in_place(&mut self) {
+        if !self.is_zero() {
+            self.negative = !self.negative;
+        }
+        self.declared_shape = (0, 0);
+        self.has_declared_shape = false;
     }
 
     /// Returns the non-negative magnitude of this value.
+    #[inline]
     pub fn abs(&self) -> Self {
-        Decimal::new_with_storage(false, self.digits.clone(), self.scale, self.storage_scale)
+        self.copy_with_sign(false)
+    }
+
+    #[inline]
+    fn copy_with_sign(&self, negative: bool) -> Self {
+        Self {
+            negative,
+            integer_digits: self.integer_digits,
+            digits: self.digits.clone(),
+            scale: self.scale,
+            storage_scale: self.storage_scale,
+            declared_shape: (0, 0),
+            has_declared_shape: false,
+            word_tail: self.word_tail,
+        }
+    }
+
+    /// SQL ABS uses `DecimalSub(0, x)` for a negative operand. Go reserves
+    /// an extra integer word when the leading word is 999999999.
+    #[inline]
+    pub fn checked_abs(&self) -> Result<Self, crate::DecimalError> {
+        let digits = self.digits.as_bytes();
+        if self.negative && digits.len() > (CODEC_WORD_BUF_LEN - 1) * DIGITS_PER_WORD {
+            if digits.len() > CODEC_WORD_BUF_LEN * DIGITS_PER_WORD {
+                // Unbounded arithmetic may leave more digits than MyDecimal can hold.
+                let words = MyDecimalWords::from_decimal(self);
+                MyDecimal::abs_integer_words(
+                    words.digits_int,
+                    words.digits_frac,
+                    words.word_buf[0],
+                )?;
+            } else {
+                // Only a full leading word of nines can use the extra carry
+                // slot. With a partial leading word no carry is possible.
+                let integer = digits.len() - self.storage_scale as usize;
+                if integer.is_multiple_of(DIGITS_PER_WORD) && digits.starts_with(b"999999999") {
+                    MyDecimal::abs_integer_words(
+                        integer as i32,
+                        self.storage_scale as i32,
+                        codec::CODEC_WORD_MAX,
+                    )?;
+                }
+            }
+        }
+        Ok(self.abs())
     }
 
     /// `-1` / `0` / `1`, for `SIGN`.
@@ -790,140 +1215,394 @@ impl Decimal {
         }
     }
 
-    /// Exact decimal addition: aligns both operands to `max(scale1, scale2)`
-    /// (an exact, no-rounding rescale — padding the shorter fractional part
-    /// with zero digits), then adds or subtracts magnitudes depending on sign.
+    /// Exact addition, including unbounded intermediate values.
     pub fn add(&self, other: &Decimal) -> Decimal {
-        if let Some(result) = self.try_add_fast(other) {
-            return result;
-        }
-        let storage_scale = self.storage_scale.max(other.storage_scale);
-        let scale = self.scale.max(other.scale);
-        let a = pad_scale(&self.digits, self.storage_scale, storage_scale);
-        let b = pad_scale(&other.digits, other.storage_scale, storage_scale);
-        if self.negative == other.negative {
-            return Decimal::new_with_storage(
-                self.negative,
-                digit_add(&a, &b),
-                scale,
-                storage_scale,
-            );
-        }
-        match digit_cmp(&a, &b) {
-            Ordering::Equal => {
-                Decimal::new_with_storage(false, "0".to_string(), scale, storage_scale)
-            }
-            Ordering::Greater => {
-                Decimal::new_with_storage(self.negative, digit_sub(&a, &b), scale, storage_scale)
-            }
-            Ordering::Less => {
-                Decimal::new_with_storage(other.negative, digit_sub(&b, &a), scale, storage_scale)
-            }
-        }
-    }
-
-    /// Fast path for the fixed-scale DECIMAL folds used by TPC-H aggregates.
-    /// Go's `MyDecimal.Add` operates directly on its nine base-1e9 words. For
-    /// the common case where both values have the same storage scale and their
-    /// coefficients fit in `i128`, doing the signed coefficient operation
-    /// directly avoids allocating two padded strings and a digit-wise result.
-    /// Any wider value or scale mismatch keeps the complete arbitrary-precision
-    /// implementation above.
-    fn try_add_fast(&self, other: &Decimal) -> Option<Decimal> {
-        // Operands with different storage scales are aligned the way the
-        // general path pads them: an exact scale-up by a power of ten. Go's
-        // `doAdd`/`doSub` align fractional word counts the same way, so
-        // `1 - l_discount` (scale 0 against scale 2) stays on the integer
-        // path instead of the digit-string path.
-        let storage_scale = self.storage_scale.max(other.storage_scale);
-        let left = Self::fast_operand(
-            &self.digits,
-            self.negative,
-            storage_scale - self.storage_scale,
-        )?;
-        let right = Self::fast_operand(
-            &other.digits,
-            other.negative,
-            storage_scale - other.storage_scale,
-        )?;
-        let sum = left.checked_add(right)?;
-        let negative = sum < 0;
-        let digits = DecimalDigits::from_unsigned(sum.unsigned_abs());
-        Some(Decimal::new_with_storage(
-            negative,
-            digits,
-            self.scale.max(other.scale),
-            storage_scale,
-        ))
-    }
-
-    /// The signed `i128` a coefficient holds after an exact scale-up by
-    /// `shift` decimal places, or `None` when it does not fit.
-    fn fast_operand(digits: &DecimalDigits, negative: bool, shift: u32) -> Option<i128> {
-        let value = i128::try_from(digits.unsigned_coefficient()?).ok()?;
-        let value = if shift == 0 {
-            value
-        } else {
-            value.checked_mul(10i128.checked_pow(shift)?)?
-        };
-        if negative {
-            value.checked_neg()
-        } else {
-            Some(value)
-        }
+        self.combine(other, false, false).0
     }
 
     /// Source `DecimalAdd`, including MyDecimal's nine-word result bound.
+    #[inline]
     pub fn add_mysql(&self, other: &Decimal) -> (Decimal, Option<DecimalCodecWarning>) {
-        let result = self.add(other);
-        // `DecimalAdd` reaches Go's `doAdd` only when both operands have the
-        // same sign. Opposite-sign inputs use `doSub` and must be bounded from
-        // the actual difference instead of this add-only heuristic.
-        if self.negative == other.negative && add_leading_word_overflow(self, other) {
-            return (
-                Decimal::max_or_min(false, (CODEC_WORD_BUF_LEN * DIGITS_PER_WORD) as u32, 0),
-                Some(DecimalCodecWarning::Overflow),
-            );
+        if let Some(value) = self.combine_inline(other, false) {
+            return (value, None);
         }
-        self.bound_add_sub_result(result)
+        self.combine(other, false, true)
     }
 
     /// Source `DecimalSub`, including MyDecimal's nine-word result bound.
+    #[inline]
     pub fn sub_mysql(&self, other: &Decimal) -> (Decimal, Option<DecimalCodecWarning>) {
-        let result = self.add(&other.negate());
-        // Go's DecimalSub reaches doAdd only when the operands have opposite
-        // signs; in that branch the same leading-word carry heuristic applies
-        // to the two magnitudes. Same-sign subtraction uses doSub and is
-        // bounded from the actual result below.
-        if self.negative != other.negative && add_leading_word_overflow(self, other) {
-            return (
-                Decimal::max_or_min(false, (CODEC_WORD_BUF_LEN * DIGITS_PER_WORD) as u32, 0),
-                Some(DecimalCodecWarning::Overflow),
-            );
+        if let Some(value) = self.combine_inline(other, true) {
+            return (value, None);
         }
-        self.bound_add_sub_result(result)
+        self.combine(other, true, true)
     }
 
-    fn bound_add_sub_result(&self, result: Decimal) -> (Decimal, Option<DecimalCodecWarning>) {
-        let split = result.digits.len() - result.storage_scale as usize;
-        let integer_digits = result.digits[..split].trim_start_matches('0').len();
-        let words_int = digits_to_words(integer_digits);
-        if words_int > CODEC_WORD_BUF_LEN {
-            // `doAdd` calls `maxDecimal` before assigning the result sign.
-            return (
-                Decimal::max_or_min(false, (CODEC_WORD_BUF_LEN * DIGITS_PER_WORD) as u32, 0),
-                Some(DecimalCodecWarning::Overflow),
-            );
+    #[inline]
+    fn zero_with_storage(scale: u32, storage_scale: u32) -> Self {
+        Self {
+            digits: DecimalDigits::zero(storage_scale.max(1) as usize),
+            negative: false,
+            integer_digits: 0,
+            scale,
+            storage_scale,
+            declared_shape: (0, 0),
+            has_declared_shape: false,
+            word_tail: 0,
         }
-        let words_frac = digits_to_words(result.storage_scale as usize);
-        if words_int + words_frac <= CODEC_WORD_BUF_LEN {
-            return (result, None);
+    }
+
+    /// Combine coefficients that fit in the inline buffer at the common scale.
+    #[inline(always)]
+    fn combine_inline(&self, other: &Decimal, subtract: bool) -> Option<Decimal> {
+        let difference = subtract != (self.negative != other.negative);
+        let (
+            DecimalDigits::Inline { data: a, len: alen },
+            DecimalDigits::Inline { data: b, len: blen },
+        ) = (&self.digits, &other.digits)
+        else {
+            if difference
+                && self.storage_scale == other.storage_scale
+                && self.digits.as_bytes().first() == other.digits.as_bytes().first()
+                && self.digits.as_bytes() == other.digits.as_bytes()
+            {
+                let scale = self.scale.max(other.scale);
+                return Some(Self::zero_with_storage(scale, scale));
+            }
+            return None;
+        };
+        let storage_scale = self.storage_scale.max(other.storage_scale);
+        let integer =
+            (u32::from(*alen) - self.storage_scale).max(u32::from(*blen) - other.storage_scale);
+        let mut integer_digits = self.integer_digits.max(other.integer_digits);
+        if integer + storage_scale > 16 || usize::from(integer_digits) > 2 * DIGITS_PER_WORD {
+            // Leave room for a partial word at the point and an extra carry
+            // word. Wider reservations need the general truncation check.
+            if u32::from(integer_digits) + storage_scale
+                > ((CODEC_WORD_BUF_LEN - 2) * DIGITS_PER_WORD) as u32
+            {
+                return None;
+            }
+            let len = integer + storage_scale;
+            let mut padded;
+            let (a, b) = if self.storage_scale == other.storage_scale {
+                (a, b)
+            } else {
+                // Leave integer zeros and hidden fractional digits to the
+                // general precision calculation. Otherwise append zeros to
+                // the shorter fraction by reading a shifted fixed-size window.
+                if len > INLINE_DECIMAL_DIGITS as u32
+                    || (integer == 1 && self.storage_scale.min(other.storage_scale) == 0)
+                    || self.word_tail | other.word_tail != 0
+                {
+                    return None;
+                }
+                let shift = self.storage_scale.abs_diff(other.storage_scale) as usize;
+                let left = self.storage_scale < other.storage_scale;
+                padded = [b'0'; INLINE_DECIMAL_DIGITS * 2];
+                padded[..INLINE_DECIMAL_DIGITS].copy_from_slice(if left { a } else { b });
+                let shifted = padded[shift..].first_chunk().unwrap();
+                if left {
+                    (shifted, b)
+                } else {
+                    (a, shifted)
+                }
+            };
+            return Some(if len <= 32 {
+                self.combine_aligned::<4>(other, a, b, integer, difference)
+            } else {
+                self.combine_aligned::<6>(other, a, b, integer, difference)
+            });
         }
-        let kept_scale = ((CODEC_WORD_BUF_LEN - words_int) * DIGITS_PER_WORD) as i32;
-        (
-            result.truncate_to_scale(kept_scale),
-            Some(DecimalCodecWarning::Truncated),
-        )
+        let scale = self.scale.max(other.scale);
+        let mut negative = self.negative;
+        let mut a = u128::from_be_bytes(*a.last_chunk::<16>().unwrap());
+        let mut b = u128::from_be_bytes(*b.last_chunk::<16>().unwrap());
+        const ZERO: u128 = u128::from_be_bytes([b'0'; 16]);
+        if self.storage_scale != other.storage_scale {
+            let shift = 8 * self.storage_scale.abs_diff(other.storage_scale);
+            let shorter = if self.storage_scale < other.storage_scale {
+                &mut a
+            } else {
+                &mut b
+            };
+            *shorter = ((*shorter ^ ZERO) << shift) ^ ZERO;
+        }
+        if difference {
+            integer_digits = if a > b {
+                *alen - self.storage_scale as u8
+            } else {
+                *blen - other.storage_scale as u8
+            };
+            if a == b {
+                return Some(Self::zero_with_storage(scale, scale));
+            }
+            if a < b {
+                std::mem::swap(&mut a, &mut b);
+                negative = !negative;
+            }
+        } else if integer_digits == 0 || integer == DIGITS_PER_WORD as u32 {
+            // Only a full leading word or two purely fractional operands
+            // can reserve an extra integer word at these widths.
+            integer_digits = (addition_integer_words(self, other) * DIGITS_PER_WORD) as u8;
+        }
+        let mut carry = difference;
+        let low = combine_block(a as u64, b as u64, difference, &mut carry);
+        let high = combine_block((a >> 64) as u64, (b >> 64) as u64, difference, &mut carry);
+        let value = (u128::from(high) << 64) | u128::from(low);
+        let skip = (value ^ ZERO).leading_zeros() / 8;
+        let mut data = [b'0'; INLINE_DECIMAL_DIGITS];
+        data[INLINE_DECIMAL_DIGITS - 16..].copy_from_slice(&value.to_be_bytes());
+        let len = if !difference && carry {
+            data[INLINE_DECIMAL_DIGITS - 17] = b'1';
+            17
+        } else {
+            (16 - skip).max(storage_scale).max(1) as u8
+        };
+        Some(Decimal {
+            negative,
+            integer_digits,
+            scale,
+            storage_scale,
+            declared_shape: (0, 0),
+            has_declared_shape: false,
+            word_tail: 0,
+            digits: DecimalDigits::Inline { data, len },
+        })
+    }
+
+    /// Both buffers are zero-padded and right-aligned at the common scale.
+    #[inline(always)]
+    fn combine_aligned<'a, const N: usize>(
+        &self,
+        other: &Decimal,
+        mut a: &'a [u8; INLINE_DECIMAL_DIGITS],
+        mut b: &'a [u8; INLINE_DECIMAL_DIGITS],
+        integer: u32,
+        difference: bool,
+    ) -> Self {
+        let scale = self.scale.max(other.scale);
+        let storage_scale = self.storage_scale.max(other.storage_scale);
+        let mut negative = self.negative;
+        let words = if difference {
+            match a.cmp(b) {
+                Ordering::Equal => return Self::zero_with_storage(scale, scale),
+                Ordering::Less => {
+                    (a, b) = (b, a);
+                    negative = !negative;
+                }
+                Ordering::Greater => {}
+            }
+            digits_to_words(integer as usize)
+        } else if integer.is_multiple_of(DIGITS_PER_WORD as u32) {
+            addition_integer_words(self, other)
+        } else {
+            // Two partial leading words cannot sum to 999999999.
+            digits_to_words(
+                usize::from(self.integer_digits.max(other.integer_digits)).max(integer as usize),
+            )
+        };
+        let mut data = [b'0'; INLINE_DECIMAL_DIGITS];
+        // Find the most significant nonzero block before counting its
+        // leading zeros. An all-zero integer must keep one digit.
+        let mut end_pos = 8u8;
+        let mut high = 1;
+        let mut carry = difference;
+        for i in 0..N {
+            let end = INLINE_DECIMAL_DIGITS - 8 * i;
+            let x = decimal_block(a, end as isize);
+            let y = decimal_block(b, end as isize);
+            let z = combine_block(x, y, difference, &mut carry);
+            let n = end.min(8);
+            data[end - n..end].copy_from_slice(&z.to_be_bytes()[8 - n..]);
+            let digits = z ^ u64::from_be_bytes(*b"00000000");
+            if digits != 0 {
+                end_pos = ((i + 1) * 8) as u8;
+                high = digits;
+            }
+        }
+        let mut len = (end_pos - (high.leading_zeros() / 8) as u8).max(storage_scale as u8);
+        if N * 8 < INLINE_DECIMAL_DIGITS && !difference && carry {
+            data[INLINE_DECIMAL_DIGITS - N * 8 - 1] = b'1';
+            len = (N * 8 + 1) as u8;
+        }
+        // At full inline width a carry into the padded high block is
+        // necessarily a single leading one.
+        let digits = if N * 8 > INLINE_DECIMAL_DIGITS && len as usize > INLINE_DECIMAL_DIGITS {
+            let mut wide = [b'1'; INLINE_DECIMAL_DIGITS + 1];
+            wide[1..].copy_from_slice(&data);
+            DecimalDigits::from_slice(&wide)
+        } else {
+            DecimalDigits::Inline { data, len }
+        };
+        let mut result =
+            Self::from_scaled_digits(negative, digits, scale.min(storage_scale), storage_scale);
+        result.integer_digits = (words * DIGITS_PER_WORD) as u8;
+        result.word_tail = self.word_tail.min(other.word_tail);
+        result
+    }
+
+    fn combine(
+        &self,
+        other: &Decimal,
+        subtract: bool,
+        bounded: bool,
+    ) -> (Decimal, Option<DecimalCodecWarning>) {
+        let difference = subtract != (self.negative != other.negative);
+        let scale = self.scale.max(other.scale);
+        let mut storage_scale = self.storage_scale.max(other.storage_scale);
+        let mut negative = self.negative;
+        let (mut left, mut right) = (self, other);
+        if difference {
+            match cmp_magnitude(
+                self.digits.as_bytes(),
+                self.storage_scale,
+                other.digits.as_bytes(),
+                other.storage_scale,
+            ) {
+                Ordering::Equal => {
+                    // Go doSub resets the storage precision to resultFrac on cancellation.
+                    if bounded {
+                        storage_scale = scale;
+                    }
+                    return (Self::zero_with_storage(scale, storage_scale), None);
+                }
+                Ordering::Less => {
+                    (left, right) = (other, self);
+                    negative = !negative;
+                }
+                Ordering::Greater => {}
+            }
+        }
+        let integer = |v: &Decimal| v.digits.len() - v.storage_scale as usize;
+        let width = integer(left).max(integer(right));
+        let mut warning = None;
+        let mut words = 0;
+        // Rust's exact intermediates can already exceed the Go buffer. For
+        // those, apply the bound to the result so large terms can cancel.
+        let oversized = width > CODEC_WORD_BUF_LEN * DIGITS_PER_WORD;
+        if bounded && !oversized {
+            words = if difference {
+                digits_to_words(integer(left))
+            } else {
+                addition_integer_words(left, right)
+            };
+            if words > CODEC_WORD_BUF_LEN {
+                return (
+                    Decimal::max_or_min(false, (CODEC_WORD_BUF_LEN * DIGITS_PER_WORD) as u32, 0),
+                    Some(DecimalCodecWarning::Overflow),
+                );
+            }
+            let limit = ((CODEC_WORD_BUF_LEN - words) * DIGITS_PER_WORD) as u32;
+            if storage_scale > limit {
+                // doAdd/doSub discard low input words before carrying or borrowing.
+                storage_scale = limit;
+                warning = Some(DecimalCodecWarning::Truncated);
+            }
+        }
+        let len = width + storage_scale as usize + 1;
+        const BUFFER_LEN: usize = (CODEC_WORD_BUF_LEN * DIGITS_PER_WORD + 1).next_multiple_of(8);
+        let mut buffer = [b'0'; BUFFER_LEN];
+        let mut extended;
+        let out = if len <= buffer.len() {
+            &mut buffer[..len.next_multiple_of(8)]
+        } else {
+            extended = vec![b'0'; len.next_multiple_of(8)];
+            &mut extended[..]
+        };
+        let mut carry = difference;
+        let left_end = integer(left) as isize;
+        let right_end = integer(right) as isize;
+        let mut end = storage_scale as isize;
+        let mut blocks = out.rchunks_exact_mut(8);
+        let padded;
+        let aligned = if left.storage_scale == storage_scale && right.storage_scale == storage_scale
+        {
+            Some((left.digits.as_bytes(), right.digits.as_bytes()))
+        } else if let (
+            None,
+            DecimalDigits::Inline { data: a, .. },
+            DecimalDigits::Inline { data: b, .. },
+        ) = (warning, &left.digits, &right.digits)
+        {
+            // Both coefficients fit after appending at most one inline
+            // buffer's worth of fractional zeros.
+            let pad = |v: &[u8; INLINE_DECIMAL_DIGITS], scale: u32| {
+                let mut data = [b'0'; 2 * INLINE_DECIMAL_DIGITS];
+                let offset = INLINE_DECIMAL_DIGITS - (storage_scale - scale) as usize;
+                data[offset..offset + INLINE_DECIMAL_DIGITS].copy_from_slice(v);
+                data
+            };
+            padded = (pad(a, left.storage_scale), pad(b, right.storage_scale));
+            Some((&padded.0[..], &padded.1[..]))
+        } else {
+            None
+        };
+        if let Some((a, b)) = aligned {
+            let (_, a) = a.as_rchunks::<8>();
+            let (_, b) = b.as_rchunks::<8>();
+            // Read complete aligned blocks directly, leaving the leading
+            // partial word and any carry to the padded loop below.
+            for ((x, y), block) in a.iter().rev().zip(b.iter().rev()).zip(&mut blocks) {
+                let digits = combine_block(
+                    u64::from_be_bytes(*x),
+                    u64::from_be_bytes(*y),
+                    difference,
+                    &mut carry,
+                );
+                block.copy_from_slice(&digits.to_be_bytes());
+                end -= 8;
+            }
+        }
+        for block in blocks {
+            let a = decimal_block(left.digits.as_bytes(), left_end + end);
+            let b = decimal_block(right.digits.as_bytes(), right_end + end);
+            let digits = combine_block(a, b, difference, &mut carry);
+            block.copy_from_slice(&digits.to_be_bytes());
+            end -= 8;
+        }
+        let mut digits = &out[out.len() - len..];
+        let min_len = storage_scale.max(1) as usize;
+        if difference {
+            while digits.len() >= min_len + 8 && digits.starts_with(b"00000000") {
+                digits = &digits[8..];
+            }
+        }
+        while digits.len() > min_len && digits[0] == b'0' {
+            digits = &digits[1..];
+        }
+        let mut result = Decimal {
+            negative,
+            integer_digits: if bounded && !oversized {
+                (words * DIGITS_PER_WORD) as u8
+            } else {
+                (digits.len() - storage_scale as usize).min(CODEC_WORD_BUF_LEN * DIGITS_PER_WORD)
+                    as u8
+            },
+            digits: DecimalDigits::from_slice(digits),
+            scale: scale.min(storage_scale),
+            storage_scale,
+            declared_shape: (0, 0),
+            has_declared_shape: false,
+            word_tail: if self.word_tail | other.word_tail == 0 {
+                0
+            } else {
+                let fraction = (self.storage_scale - u32::from(self.word_tail))
+                    .max(other.storage_scale - u32::from(other.word_tail));
+                storage_scale.saturating_sub(fraction) as u8
+            },
+        };
+        if !bounded && result.negative && result.is_zero() {
+            result.negative = false;
+        }
+        if bounded && oversized {
+            let (mut result, warning) = bound_decimal_codec_result(result, 0);
+            if warning == Some(DecimalCodecWarning::Overflow) {
+                result.negative = false;
+            }
+            return (result, warning);
+        }
+        (result, warning)
     }
 
     /// Exact decimal multiplication: result scale is `scale1 + scale2`
@@ -944,176 +1623,256 @@ impl Decimal {
     /// The returned warning is the source `ErrTruncated`/`ErrOverflow`
     /// outcome. [`Self::mul`] remains the exact digit-string primitive used
     /// below the MySQL storage boundary; SQL behavior must use this method.
+    #[inline]
     pub fn mul_mysql(&self, other: &Decimal) -> (Decimal, Option<DecimalCodecWarning>) {
-        // TPC-H DECIMAL(15,2) arithmetic is far below MySQL's nine-word
-        // boundary. Avoid converting both operands through decimal strings
-        // and base-1e9 words in this common exact case; wider values retain
-        // the complete source implementation below.
-        if let Some(product) = self.try_mul_mysql_fast(other) {
+        // For integral inputs the source rejects an oversized
+        // result before multiplying. Preserve the sign even on zero.
+        let integer_digits = usize::from(self.integer_digits) + usize::from(other.integer_digits);
+        if integer_digits > CODEC_WORD_BUF_LEN * DIGITS_PER_WORD
+            && self.storage_scale == 0
+            && other.storage_scale == 0
+        {
+            let mut zero = Self::zero_with_storage(0, 0);
+            zero.negative = self.negative != other.negative;
+            return (zero, Some(DecimalCodecWarning::Overflow));
+        }
+        // Two short coefficients need at most four fractional words.
+        // Allow for leading integer words reserved by the inputs.
+        if let (
+            DecimalDigits::Inline { data: a, len: alen },
+            DecimalDigits::Inline { data: b, len: blen },
+        ) = (&self.digits, &other.digits)
+        {
+            let width = usize::from((*alen).max(*blen));
+            let scale = (self.scale + other.scale).min(CODEC_MAX_DECIMAL_SCALE as u32);
+            let storage_scale = self.storage_scale + other.storage_scale;
+            let narrow_pair = width <= 2 * DIGITS_PER_WORD && integer_digits <= 5 * DIGITS_PER_WORD;
+            // Long fractions can still have a one-word coefficient. Check
+            // this only when the other operand already fits in one word.
+            let small = if width <= DIGITS_PER_WORD {
+                narrow_pair
+            } else if (*alen).min(*blen) as usize <= DIGITS_PER_WORD
+                && storage_scale as usize <= PRODUCT_WORD_SCALE
+                && integer_digits <= 4 * DIGITS_PER_WORD
+            {
+                let larger = if alen > blen { a } else { b };
+                const HIGH: usize = INLINE_DECIMAL_DIGITS - DIGITS_PER_WORD;
+                larger[..HIGH] == [b'0'; HIGH]
+            } else {
+                false
+            };
+            if small {
+                let x = crate::mydecimal::parse_decimal_group(
+                    a.last_chunk::<DIGITS_PER_WORD>().unwrap(),
+                ) as u64;
+                let y = crate::mydecimal::parse_decimal_group(
+                    b.last_chunk::<DIGITS_PER_WORD>().unwrap(),
+                ) as u64;
+                let coefficient = x * y;
+                let digits = DecimalDigits::compact(coefficient, storage_scale as u8);
+                return (
+                    self.product(
+                        other,
+                        digits,
+                        coefficient != 0,
+                        scale,
+                        storage_scale as usize,
+                    ),
+                    None,
+                );
+            }
+            if narrow_pair {
+                let (digits, nonzero) = multiply_groups::<2, 2>(
+                    a,
+                    b,
+                    usize::from(*alen + *blen),
+                    storage_scale as usize,
+                );
+                return (
+                    self.product(other, digits, nonzero, scale, storage_scale as usize),
+                    None,
+                );
+            }
+        }
+        if let Some(product) = self.mul_exact(other) {
             return (product, None);
         }
-        let left = MyDecimalWords::from_decimal(self);
-        let right = MyDecimalWords::from_decimal(other);
-        let words_int_left = digits_to_words(left.digits_int.max(0) as usize) as i32;
-        let mut words_frac_left = digits_to_words(left.digits_frac.max(0) as usize) as i32;
-        let mut words_int_right = digits_to_words(right.digits_int.max(0) as usize) as i32;
-        let mut words_frac_right = digits_to_words(right.digits_frac.max(0) as usize) as i32;
-        let requested_words_int =
-            digits_to_words((left.digits_int + right.digits_int).max(0) as usize) as i32;
-        let requested_words_frac = words_frac_left + words_frac_right;
-        let (words_int, words_frac, warning) =
-            fix_word_cnt_error(requested_words_int as usize, requested_words_frac as usize);
-        let words_int = words_int as i32;
-        let words_frac = words_frac as i32;
+        self.mul_wide(other)
+    }
+
+    fn mul_wide(&self, other: &Decimal) -> (Decimal, Option<DecimalCodecWarning>) {
         let result_scale = (self.scale + other.scale).min(CODEC_MAX_DECIMAL_SCALE as u32);
-
+        let integer = usize::from(self.integer_digits) + usize::from(other.integer_digits);
+        let left = digits_to_words(self.storage_scale as usize);
+        let right = digits_to_words(other.storage_scale as usize);
+        let (_, kept, warning) = fix_word_cnt_error(digits_to_words(integer), left + right);
+        let negative = self.negative != other.negative;
         if warning == Some(DecimalCodecWarning::Overflow) {
-            // Go assigns `to.negative` before returning ErrOverflow.  The
-            // fixed-word receiver therefore retains a signed zero when the
-            // operands have opposite signs; preserve that observable
-            // `ToString` result instead of normalizing it away.
-            return (
-                Decimal::new_with_storage_preserving_zero_sign(
-                    self.negative != other.negative,
-                    "0".to_owned(),
-                    result_scale,
-                    result_scale,
-                ),
-                warning,
-            );
+            let mut zero = Self::zero_with_storage(result_scale, result_scale);
+            zero.negative = negative;
+            return (zero, warning);
         }
 
-        let mut tmp_int = requested_words_int;
-        let mut tmp_frac = requested_words_frac;
-        if warning.is_some() {
-            if tmp_int > words_int {
-                tmp_int -= words_int;
-                tmp_frac = tmp_int >> 1;
-                words_int_right -= tmp_int - tmp_frac;
-                words_frac_left = 0;
-                words_frac_right = 0;
-            } else {
-                tmp_frac -= words_frac;
-                tmp_int = tmp_frac >> 1;
-                if words_frac_left <= words_frac_right {
-                    words_frac_left -= tmp_int;
-                    words_frac_right -= tmp_frac - tmp_int;
-                } else {
-                    words_frac_right -= tmp_int;
-                    words_frac_left -= tmp_frac - tmp_int;
-                }
-            }
-        }
-
-        let mut product = MyDecimalWords {
-            negative: left.negative != right.negative,
-            digits_int: words_int * DIGITS_PER_WORD as i32,
-            digits_frac: (left.digits_frac + right.digits_frac)
-                .min(words_frac * DIGITS_PER_WORD as i32),
-            word_buf: [0; CODEC_WORD_BUF_LEN],
+        // DecimalMul discards half the excess words from each operand,
+        // taking the odd word from the longer fraction (right on a tie).
+        // This can discard low integer words of the shorter operand too.
+        let lost = left + right - kept;
+        let lost_left = if left > right {
+            lost.div_ceil(2)
+        } else {
+            lost / 2
         };
-
-        let mut start_to = words_int + words_frac - 1;
-        let start_right = words_int_right + words_frac_right - 1;
-        let mut index_left = words_int_left + words_frac_left - 1;
-        while index_left >= 0 {
-            let mut carry = 0;
-            let mut index_to = start_to;
-            let mut index_right = start_right;
-            while index_right >= 0 {
-                let value = i64::from(left.word_buf[index_left as usize])
-                    * i64::from(right.word_buf[index_right as usize]);
-                let base = i64::from(CODEC_POWERS10[DIGITS_PER_WORD]);
-                let high = (value / base) as i32;
-                let low = (value - i64::from(high) * base) as i32;
-                (product.word_buf[index_to as usize], carry) =
-                    add_two_decimal_words(product.word_buf[index_to as usize], low, carry);
-                carry += high;
-                index_right -= 1;
-                index_to -= 1;
-            }
-            if carry > 0 {
-                if index_to < 0 {
-                    return (
-                        Decimal::new_with_storage_preserving_zero_sign(
-                            self.negative != other.negative,
-                            "0".to_owned(),
-                            result_scale,
-                            result_scale,
-                        ),
-                        Some(DecimalCodecWarning::Overflow),
-                    );
-                }
-                (product.word_buf[index_to as usize], carry) =
-                    add_decimal_words(product.word_buf[index_to as usize], 0, carry);
-            }
-            index_to -= 1;
-            while carry > 0 {
-                if index_to < 0 {
-                    return (
-                        Decimal::new_with_storage_preserving_zero_sign(
-                            self.negative != other.negative,
-                            "0".to_owned(),
-                            result_scale,
-                            result_scale,
-                        ),
-                        Some(DecimalCodecWarning::Overflow),
-                    );
-                }
-                (product.word_buf[index_to as usize], carry) =
-                    add_decimal_words(product.word_buf[index_to as usize], 0, carry);
-                index_to -= 1;
-            }
-            start_to -= 1;
-            index_left -= 1;
+        fn retained(d: &Decimal, words: usize, lost: usize) -> (&[u8], isize) {
+            let raw = d.digits.as_bytes();
+            let source = d.storage_scale as isize;
+            let scale = source.min((words as isize - lost as isize) * DIGITS_PER_WORD as isize);
+            let end = raw.len().saturating_sub((source - scale) as usize);
+            (&raw[..end], scale)
         }
-
-        if product.word_buf[..(words_int + words_frac) as usize]
-            .iter()
-            .all(|word| *word == 0)
-        {
-            return (Decimal::new(false, "0".to_owned(), result_scale), warning);
+        let (a, a_scale) = retained(self, left, lost_left);
+        let (b, b_scale) = retained(other, right, lost - lost_left);
+        let storage = (self.storage_scale as usize + other.storage_scale as usize)
+            .min(kept * DIGITS_PER_WORD);
+        let is_zero = |raw: &[u8]| {
+            raw.first()
+                .is_none_or(|&b| b == b'0' && significant_digits(raw) == 0)
+        };
+        if is_zero(a) || is_zero(b) {
+            let stored = if negative {
+                result_scale
+            } else {
+                storage.min(PRODUCT_SCALE) as u32
+            };
+            let mut zero = Self::zero_with_storage(result_scale, stored);
+            if !negative && integer != 0 {
+                zero.integer_digits = DIGITS_PER_WORD as u8;
+            }
+            return (zero, warning);
         }
-
-        let value = product.to_decimal();
-        let storage_scale = value.storage_scale.max(result_scale);
+        // A surviving partial word includes zero padding to its right.
+        let padding = (storage as isize - a_scale - b_scale) as usize;
+        if a.len() + b.len() + padding > CODEC_WORD_BUF_LEN * DIGITS_PER_WORD {
+            // Exact Rust intermediates may exceed the MyDecimal buffer.
+            let mut zero = Self::zero_with_storage(result_scale, result_scale);
+            zero.negative = negative;
+            return (zero, Some(DecimalCodecWarning::Overflow));
+        }
+        let (digits, nonzero) = multiply_padded(a, b, padding, storage);
         (
-            value.round_or_truncate_to_scale_with_storage(result_scale as i32, true, storage_scale),
+            self.product(
+                other,
+                digits,
+                nonzero,
+                result_scale,
+                storage.min(PRODUCT_WORD_SCALE),
+            ),
             warning,
         )
     }
 
-    /// Exact bounded multiply for values whose unscaled digits fit in `i128`.
-    /// Returning `None` deliberately keeps all overflow, scale, and nine-word
-    /// warning behavior in [`Self::mul_mysql`]'s complete implementation.
-    fn try_mul_mysql_fast(&self, other: &Decimal) -> Option<Decimal> {
-        let result_scale = self.scale.checked_add(other.scale)?;
-        if result_scale > CODEC_MAX_DECIMAL_SCALE as u32 {
+    /// Multiply complete coefficients when both fractions fit.
+    #[inline]
+    fn mul_exact(&self, other: &Decimal) -> Option<Decimal> {
+        let scale = self
+            .scale
+            .checked_add(other.scale)?
+            .min(CODEC_MAX_DECIMAL_SCALE as u32);
+        let storage = self.storage_scale.checked_add(other.storage_scale)? as usize;
+        let len = self.digits.len() + other.digits.len();
+        let width = self.digits.len().max(other.digits.len());
+        // Integer and fractional words are rounded up independently in Go.
+        // With a total of at most 63 digits, even two partial words fit.
+        let integer = (usize::from(self.integer_digits) + usize::from(other.integer_digits))
+            .max(len - storage);
+        if integer + storage > (CODEC_WORD_BUF_LEN - 2) * DIGITS_PER_WORD
+            && digits_to_words(integer)
+                + digits_to_words(self.storage_scale as usize)
+                + digits_to_words(other.storage_scale as usize)
+                > CODEC_WORD_BUF_LEN
+        {
             return None;
         }
-        let left = i128::try_from(self.digits.unsigned_coefficient()?).ok()?;
-        let right = i128::try_from(other.digits.unsigned_coefficient()?).ok()?;
-        let product = left.checked_mul(right)?;
-        let negative = (product < 0) || (self.negative != other.negative && product != 0);
-        // Keep the fixed-scale fast path allocation-free for the coefficient
-        // itself. `to_string` rebuilt a heap `String` for every DECIMAL
-        // multiply even though the value already fits in `i128`; the add
-        // path uses the same inline digit representation.
-        let digits = DecimalDigits::from_unsigned(product.unsigned_abs());
-        let storage_scale = self.storage_scale.checked_add(other.storage_scale)?;
-        Some(Decimal::new_with_storage(
-            negative,
+        if storage > PRODUCT_WORD_SCALE {
+            // If one coefficient alone supplies enough leading zeros,
+            // the product lies entirely below the last stored digit.
+            let zeros = len - storage + PRODUCT_WORD_SCALE;
+            let below = |v: &Self| {
+                v.digits
+                    .as_bytes()
+                    .get(..zeros)
+                    .is_some_and(|prefix| significant_digits(prefix) == 0)
+            };
+            if below(self) || below(other) {
+                // Go clears the sign only when its full word product is
+                // zero, including digits beyond the printed coefficient.
+                let negative = self.negative != other.negative;
+                if negative && (self.is_zero() || other.is_zero()) {
+                    return Some(Self::zero_with_storage(scale, scale));
+                }
+                let mut value = Self::zero_with_storage(scale, PRODUCT_SCALE as u32);
+                value.negative = negative;
+                if integer != 0 {
+                    value.integer_digits = DIGITS_PER_WORD as u8;
+                }
+                return Some(value);
+            }
+        }
+        let (digits, nonzero) =
+            if let (DecimalDigits::Inline { data: a, .. }, DecimalDigits::Inline { data: b, .. }) =
+                (&self.digits, &other.digits)
+            {
+                match width {
+                    1..=27 => multiply_groups::<3, 3>(a, b, len, storage),
+                    28..=36 => multiply_groups::<4, 4>(a, b, len, storage),
+                    _ => multiply_groups::<5, 5>(a, b, len, storage),
+                }
+            } else {
+                multiply_padded(self.digits.as_bytes(), other.digits.as_bytes(), 0, storage)
+            };
+        Some(self.product(
+            other,
             digits,
-            result_scale,
-            storage_scale,
+            nonzero,
+            scale,
+            storage.min(PRODUCT_WORD_SCALE),
         ))
+    }
+
+    #[inline]
+    fn product(
+        &self,
+        other: &Decimal,
+        digits: DecimalDigits,
+        nonzero: bool,
+        scale: u32,
+        storage: usize,
+    ) -> Decimal {
+        if !nonzero && self.negative != other.negative {
+            return Self::zero_with_storage(scale, scale);
+        }
+        // Go drops leading zero words but keeps one if either input
+        // reserved integer space. Later operations use this rounded width.
+        let integer = (digits.len() - storage) as u8;
+        let reserved = u8::from(self.integer_digits | other.integer_digits != 0);
+        Decimal {
+            negative: self.negative != other.negative && nonzero,
+            integer_digits: integer
+                .max(reserved)
+                .next_multiple_of(DIGITS_PER_WORD as u8),
+            digits,
+            declared_shape: (0, 0),
+            has_declared_shape: false,
+            word_tail: storage.saturating_sub(PRODUCT_SCALE) as u8,
+            scale,
+            storage_scale: storage as u32,
+        }
     }
 
     /// Source `MyDecimal.Shift`: multiply by `10^shift` inside MyDecimal's
     /// fixed nine-word buffer. Integer overflow leaves the value untouched;
     /// excess fractional words are rounded half-up and reported as truncated.
     pub fn shift_mysql(&self, shift: i32) -> (Decimal, Option<DecimalCodecWarning>) {
-        self.shift_mysql_with_word_limit(shift, CODEC_WORD_BUF_LEN)
+        self.shift_mysql_with_word_limit(shift, CODEC_WORD_BUF_LEN, false)
     }
 
     /// The source tests temporarily reduce Go's package-global `wordBufLen`.
@@ -1122,66 +1881,111 @@ impl Decimal {
         &self,
         shift: i32,
         word_limit: usize,
+        parsing_exponent: bool,
     ) -> (Decimal, Option<DecimalCodecWarning>) {
         if shift == 0 {
             return (self.clone(), None);
         }
-        if self.is_zero() {
-            return (Decimal::from_int(0), None);
-        }
-
-        let mut digits = self.digits.clone();
-        let mut scale = i64::from(self.storage_scale) - i64::from(shift);
-        if scale < 0 {
-            digits.push_str(&"0".repeat((-scale) as usize));
-            scale = 0;
-        }
-
-        // Shift computes new bounds from the first and last non-zero digit.
-        while scale > 0 && digits.ends_with('0') {
-            digits.pop();
-            scale -= 1;
-        }
-        while digits.len() < scale as usize {
-            digits.insert(0, '0');
-        }
-        let exact = Decimal::new(self.negative, digits, scale as u32);
-        let split = exact.digits.len() - exact.storage_scale as usize;
-        let integer_digits = exact.digits[..split].trim_start_matches('0').len();
-        let words_int = digits_to_words(integer_digits);
-        if words_int > word_limit {
+        let raw = self.digits.as_bytes();
+        let Some(first) = raw.iter().position(|&digit| digit != b'0') else {
+            return (Self::zero_with_storage(0, 0), None);
+        };
+        let significant = &raw[first..];
+        // Compute bounds before allocating. Even the largest exponent can
+        // only leave nine words of significant digits in a MyDecimal.
+        let point = significant.len() as i64 - i64::from(self.storage_scale) + i64::from(shift);
+        let capacity = (word_limit * DIGITS_PER_WORD) as i64;
+        if point > capacity {
             return (self.clone(), Some(DecimalCodecWarning::Overflow));
         }
-
-        let words_frac = digits_to_words(exact.storage_scale as usize);
-        if words_int + words_frac <= word_limit {
-            return (exact, None);
+        if point <= -capacity {
+            return (
+                Self::zero_with_storage(0, 0),
+                Some(DecimalCodecWarning::Truncated),
+            );
         }
 
-        let kept_scale = ((word_limit - words_int) * DIGITS_PER_WORD) as i32;
-        let rounded = exact.round_to_scale(kept_scale);
-        // Go checks the pre-round digit bounds after applying the carry. If
-        // every source digit was below the retained fractional boundary, a
-        // carry from rounding must not resurrect that shifted-out value.
-        let discarded_digits = exact.storage_scale.saturating_sub(kept_scale as u32) as usize;
-        let retained_len = exact.digits.len().saturating_sub(discarded_digits);
-        if exact.digits[..retained_len]
-            .bytes()
-            .all(|digit| digit == b'0')
+        let integer = point.max(0) as usize;
+        let left = (-point).max(0) as usize;
+        let end = significant_digits(significant);
+        let scale = (end + left).saturating_sub(integer);
+        let available = (word_limit - digits_to_words(integer)) * DIGITS_PER_WORD;
+        let kept = scale.min(available);
+        let length = integer + kept;
+        let copied = (length - left).min(significant.len());
+        let retained = &significant[..copied];
+        let truncated = kept < scale;
+        let digits = if !truncated || significant[copied] < b'5' {
+            DecimalDigits::padded_prefix(retained, left, None, length)
+        } else if let Some(i) = last_non_nine(retained) {
+            DecimalDigits::padded_prefix(&retained[..i], left, Some(retained[i] + 1), length)
+        } else if self.integer_digits == 0
+            && raw.len() == self.storage_scale as usize
+            && first == 0
+            && point < 0
+            && copied >= DIGITS_PER_WORD
+            && left >= DIGITS_PER_WORD
+            && word_limit == CODEC_WORD_BUF_LEN
+            && raw.len() <= capacity as usize
         {
-            return (Decimal::from_int(0), Some(DecimalCodecWarning::Truncated));
+            // Round inserted the integer word 1 before the fractional words.
+            // Shift uses the original point (word zero), so it reads that
+            // carry as the first fractional word, 000000001. Both the carry
+            // word and the shifted fraction fit without another truncation.
+            DecimalDigits::padded_prefix(b"1", left + DIGITS_PER_WORD - 1, None, length)
+        } else {
+            // Go rounds the original words before shifting. A leading carry
+            // can cross a word boundary and change which digits survive.
+            if word_limit == CODEC_WORD_BUF_LEN {
+                if let Some(result) = self.shift_with_word_carry(shift, parsing_exponent) {
+                    return result;
+                }
+            }
+            if left == 0 && digits_to_words(integer + 1) > word_limit {
+                return (self.clone(), Some(DecimalCodecWarning::Overflow));
+            }
+            DecimalDigits::padded_prefix(
+                b"1",
+                left.saturating_sub(1),
+                None,
+                length + usize::from(left == 0),
+            )
+        };
+        let result = Self::from_scaled_digits(self.negative, digits, kept as u32, kept as u32);
+        (result, truncated.then_some(DecimalCodecWarning::Truncated))
+    }
+
+    fn shift_with_word_carry(
+        &self,
+        shift: i32,
+        parsing_exponent: bool,
+    ) -> Option<(Decimal, Option<DecimalCodecWarning>)> {
+        let mut words = MyDecimal::from_decimal_parts(
+            self.negative,
+            self.digits.as_bytes(),
+            self.storage_scale,
+            self.scale,
+            self.integer_digits,
+        )
+        .ok()?;
+        let warning = words.shift(shift).map(|warning| match warning {
+            crate::DecimalError::Truncated => DecimalCodecWarning::Truncated,
+            crate::DecimalError::Overflow => DecimalCodecWarning::Overflow,
+            _ => unreachable!("Shift reports only truncation or overflow"),
+        });
+        if parsing_exponent {
+            words.clear_sign_if_zero();
         }
-        if rounded.is_zero() {
-            return (Decimal::from_int(0), Some(DecimalCodecWarning::Truncated));
-        }
-        let rounded_split = rounded.digits.len() - rounded.storage_scale as usize;
-        let rounded_integer_digits = rounded.digits[..rounded_split]
-            .trim_start_matches('0')
-            .len();
-        if digits_to_words(rounded_integer_digits) > word_limit {
-            return (self.clone(), Some(DecimalCodecWarning::Overflow));
-        }
-        (rounded, Some(DecimalCodecWarning::Truncated))
+        let mut buffer = [b'0'; COEFFICIENT_CAPACITY];
+        let (negative, len, scale, _) = words.to_decimal_parts(&mut buffer);
+        let mut result = Self::new_with_storage_preserving_zero_sign(
+            negative,
+            DecimalDigits::from_padded_buffer(&buffer, len, scale),
+            scale,
+            scale,
+        );
+        result.integer_digits = words.integer_digits();
+        Some((result, warning))
     }
 
     /// Truncating division (`DIV`) and its remainder (`MOD`): pads both
@@ -1230,18 +2034,35 @@ impl Decimal {
         let scale = self.scale.max(other.scale);
         let left_shift = storage_scale - self.storage_scale;
         let right_shift = storage_scale - other.storage_scale;
-        let remainder = match (
+        let a = self.digits.as_bytes();
+        let b = other.digits.as_bytes();
+        let aligned = left_shift == 0 && right_shift == 0;
+        let remainder = if aligned
+            && a[0] != b'0'
+            && b[0] != b'0'
+            && (a.len() < b.len() || (a.len() == b.len() && a < b))
+        {
+            // With normalized coefficients and a zero quotient, no
+            // conversion to an integer or back to digits is needed.
+            self.digits.clone()
+        } else if let Some(r) = wide_remainder(&self.digits, &other.digits, aligned) {
+            r
+        } else if let (Some(left), Some(right)) = (
             scaled_u128(&self.digits, left_shift),
             scaled_u128(&other.digits, right_shift),
         ) {
-            (Some(left), Some(right)) => DecimalDigits::from_unsigned(left % right),
-            _ => {
-                let left = scaled_big_uint(&self.digits, left_shift);
-                let right = scaled_big_uint(&other.digits, right_shift);
-                (left % right).to_str_radix(10).into()
-            }
+            let value = if left <= u128::from(u64::MAX) && right <= u128::from(u64::MAX) {
+                u128::from(left as u64 % right as u64)
+            } else {
+                left % right
+            };
+            DecimalDigits::from_unsigned(value)
+        } else {
+            let left = scaled_big_uint(&self.digits, left_shift);
+            let right = scaled_big_uint(&other.digits, right_shift);
+            (left % right).to_str_radix(10).into()
         };
-        Some(Decimal::new_with_storage(
+        Some(Self::from_normalized(
             self.negative,
             remainder,
             scale,
@@ -1278,22 +2099,43 @@ impl Decimal {
 
     /// Source `DecimalDiv`, retaining the fixed-word disposition beside the
     /// quotient. `None` means division by zero.
+    #[inline]
     pub fn div_mysql_with_warning(
         &self,
         other: &Decimal,
         frac_increment: u32,
     ) -> Option<(Decimal, Option<DecimalCodecWarning>)> {
-        self.div_mysql_unbounded(other, frac_increment)
-            .map(bound_decimal_codec_result)
-    }
-
-    fn div_mysql_unbounded(&self, other: &Decimal, frac_increment: u32) -> Option<Decimal> {
         if other.is_zero() {
             return None;
         }
         let result_scale = (self.scale + frac_increment).min(CODEC_MAX_DECIMAL_SCALE as u32);
         if self.is_zero() {
-            return Some(Decimal::new(false, "0".to_owned(), result_scale));
+            return Some((Decimal::zero_with_storage(result_scale, result_scale), None));
+        }
+        if self.storage_scale == 0
+            && other.storage_scale == 0
+            && (1..=9).contains(&frac_increment)
+            && self.digits.len() <= 18
+            && other.digits.len() <= 18
+        {
+            // Keep one full fractional word, also when result_scale displays
+            // fewer digits. The scaled numerator needs at most three words.
+            let a = self.digits.unsigned_coefficient().unwrap() as u64;
+            let b = other.digits.unsigned_coefficient().unwrap() as u64;
+            let q = if let Some(n) = a.checked_mul(1_000_000_000) {
+                u128::from(n / b)
+            } else {
+                u128::from(a) * 1_000_000_000 / u128::from(b)
+            };
+            let digits = match u64::try_from(q) {
+                Ok(small) => DecimalDigits::compact(small, 9),
+                Err(_) => DecimalDigits::from_unsigned(q),
+            };
+            let negative = q != 0 && self.negative != other.negative;
+            return Some((
+                Self::from_scaled_digits(negative, digits, result_scale, 9),
+                None,
+            ));
         }
         let frac1 = word_scale(self.storage_scale);
         let frac2 = word_scale(other.storage_scale);
@@ -1304,25 +2146,116 @@ impl Decimal {
         // Divide the unsigned integer coefficients. Cancel the common
         // denominator so only the dividend needs to scale up.
         let shift = storage_scale - self.storage_scale + other.storage_scale;
-        let quotient = scaled_quotient(&self.digits, &other.digits, shift);
-        Some(Decimal::new_with_storage(
+        // A result of at most eight words fits even with a partial word
+        // on either side of the point. Wider quotients need Go's bound.
+        if shift < ((CODEC_WORD_BUF_LEN - 1) * DIGITS_PER_WORD) as u32
+            && storage_scale <= ((CODEC_WORD_BUF_LEN - 1) * DIGITS_PER_WORD) as u32
+        {
+            if let Some(digits) = near_unit_quotient(
+                self.digits.as_bytes(),
+                other.digits.as_bytes(),
+                shift as usize,
+                storage_scale as usize,
+            ) {
+                return Some((
+                    Self::from_scaled_digits(
+                        self.negative != other.negative,
+                        digits,
+                        result_scale,
+                        storage_scale,
+                    ),
+                    None,
+                ));
+            }
+        }
+        let digits = scaled_quotient(&self.digits, &other.digits, shift);
+        let result = Self::from_normalized(
             self.negative != other.negative,
-            quotient,
+            digits,
             result_scale,
             storage_scale,
-        ))
+        );
+        // Go reserves integer words from the leading input words, before
+        // division. Tied leading words can reserve one extra digit. This
+        // matters only when it displaces a fractional word.
+        let reserved = if result.digits.len() >= CODEC_WORD_BUF_LEN * DIGITS_PER_WORD {
+            division_integer_words(self, other)
+        } else {
+            0
+        };
+        Some(bound_decimal_codec_result(result, reserved))
+    }
+
+    #[inline]
+    fn from_normalized(
+        negative: bool,
+        mut digits: DecimalDigits,
+        result_scale: u32,
+        storage_scale: u32,
+    ) -> Self {
+        // A normalized unsigned coefficient needs only fractional padding.
+        let negative = negative && digits.as_bytes()[0] != b'0';
+        let integer_digits = digits.len().saturating_sub(storage_scale as usize);
+        if digits.len() < storage_scale as usize {
+            digits.normalize(storage_scale as usize);
+        }
+        Decimal {
+            digits,
+            negative,
+            integer_digits: integer_digits.min(CODEC_WORD_BUF_LEN * DIGITS_PER_WORD) as u8,
+            scale: result_scale,
+            storage_scale,
+            declared_shape: (0, 0),
+            has_declared_shape: false,
+            word_tail: 0,
+        }
     }
 
     /// MyDecimal `ToString`, which exposes stored fraction words without the
     /// `resultFrac` presentation rounding used by `String`.
     pub fn storage_string(&self) -> String {
-        Decimal::new_with_storage(
-            self.negative,
-            self.digits.clone(),
-            self.storage_scale,
-            self.storage_scale,
-        )
-        .to_string()
+        let mut output = String::new();
+        self.write_digits(&mut output, self.word_tail)
+            .expect("writing to a string cannot fail");
+        output
+    }
+
+    fn write_digits(&self, f: &mut impl std::fmt::Write, tail: u8) -> std::fmt::Result {
+        if self.storage_scale == 0 && !self.negative {
+            return f.write_str(self.digits.as_str());
+        }
+        let raw = self.digits.as_bytes();
+        let (integer, fraction) = raw.split_at(raw.len() - self.storage_scale as usize);
+        let fraction = &fraction[..fraction.len() - usize::from(tail)];
+        let integer = if integer.is_empty() { b"0" } else { integer };
+        // Write the full number at once so String can allocate exactly once.
+        // Extra bytes cover the sign, leading zero and decimal point.
+        let mut buf = [0; CODEC_WORD_BUF_LEN * DIGITS_PER_WORD + 3];
+        if raw.len() <= CODEC_WORD_BUF_LEN * DIGITS_PER_WORD {
+            buf[0] = b'-';
+            let mut end = 1 + integer.len();
+            buf[1..end].copy_from_slice(integer);
+            if !fraction.is_empty() {
+                buf[end] = b'.';
+                end += 1;
+                buf[end..end + fraction.len()].copy_from_slice(fraction);
+                end += fraction.len();
+            }
+            let start = usize::from(!self.negative);
+            return f.write_str(
+                std::str::from_utf8(&buf[start..end]).expect("decimal digits are ASCII"),
+            );
+        }
+        // Exact arithmetic also supports coefficients larger than MyDecimal.
+        if self.negative {
+            f.write_str("-")?;
+        }
+        f.write_str(std::str::from_utf8(integer).expect("decimal digits are ASCII"))?;
+        if !fraction.is_empty() {
+            f.write_str(".")?;
+            f.write_str(std::str::from_utf8(fraction).expect("decimal digits are ASCII"))?;
+        }
+        Ok(())
     }
 
     /// True (rounding) division by a positive integer divisor, to
@@ -1400,41 +2333,62 @@ impl Decimal {
 
     /// Source `MyDecimal.ToInt`: truncates toward zero and reports a non-zero
     /// discarded fraction separately from overflow.
+    #[inline]
     pub fn to_i64_trunc(&self) -> (i64, Option<DecimalIntegerWarning>) {
-        let split = self.digits.len() - self.storage_scale as usize;
-        let integer = self.digits[..split].trim_start_matches('0');
-        let integer = if integer.is_empty() { "0" } else { integer };
-        let magnitude = integer.parse::<u64>();
-        let value = match (self.negative, magnitude) {
-            (false, Ok(value)) if value <= i64::MAX as u64 => value as i64,
-            (true, Ok(value)) if value <= i64::MIN.unsigned_abs() => {
-                if value == i64::MIN.unsigned_abs() {
-                    i64::MIN
-                } else {
-                    -(value as i64)
-                }
+        let raw = self.digits.as_bytes();
+        let (integer, fraction) = raw.split_at(raw.len() - self.storage_scale as usize);
+        let magnitude = if integer.len() <= 18 {
+            short_coefficient(integer)
+        } else {
+            let limit = if self.negative { i64::MIN } else { i64::MAX };
+            if integer.len() > 19 {
+                return (limit, Some(DecimalIntegerWarning::Overflow));
             }
-            (false, _) => return (i64::MAX, Some(DecimalIntegerWarning::Overflow)),
-            (true, _) => return (i64::MIN, Some(DecimalIntegerWarning::Overflow)),
+            let v = u64::from(integer[0] - b'0') * 1_000_000_000_000_000_000
+                + short_coefficient(&integer[1..]);
+            if v > limit.unsigned_abs() {
+                return (limit, Some(DecimalIntegerWarning::Overflow));
+            }
+            v
         };
-        let truncated = self.digits[split..].bytes().any(|digit| digit != b'0');
-        (value, truncated.then_some(DecimalIntegerWarning::Truncated))
+        let value = if self.negative {
+            magnitude.wrapping_neg()
+        } else {
+            magnitude
+        };
+        (
+            value as i64,
+            (significant_digits(fraction) != 0).then_some(DecimalIntegerWarning::Truncated),
+        )
     }
 
     /// Source `MyDecimal.ToUint`: truncates toward zero, rejects negatives,
     /// and saturates positive overflow.
+    #[inline]
     pub fn to_u64_trunc(&self) -> (u64, Option<DecimalIntegerWarning>) {
         if self.negative {
             return (0, Some(DecimalIntegerWarning::Overflow));
         }
-        let split = self.digits.len() - self.storage_scale as usize;
-        let integer = self.digits[..split].trim_start_matches('0');
-        let integer = if integer.is_empty() { "0" } else { integer };
-        let Ok(value) = integer.parse::<u64>() else {
-            return (u64::MAX, Some(DecimalIntegerWarning::Overflow));
+        let raw = self.digits.as_bytes();
+        let (integer, fraction) = raw.split_at(raw.len() - self.storage_scale as usize);
+        let value = if integer.len() <= 18 {
+            short_coefficient(integer)
+        } else {
+            // The integer has no leading zeros. Compare against the exact
+            // boundary before accumulating its last two base-1e9 words.
+            if integer.len() > 20
+                || (integer.len() == 20 && integer > b"18446744073709551615".as_slice())
+            {
+                return (u64::MAX, Some(DecimalIntegerWarning::Overflow));
+            }
+            let (high, low) = integer.split_at(integer.len() - 18);
+            crate::mydecimal::parse_decimal_group(high) as u64 * 1_000_000_000_000_000_000
+                + short_coefficient(low)
         };
-        let truncated = self.digits[split..].bytes().any(|digit| digit != b'0');
-        (value, truncated.then_some(DecimalIntegerWarning::Truncated))
+        (
+            value,
+            (significant_digits(fraction) != 0).then_some(DecimalIntegerWarning::Truncated),
+        )
     }
 
     /// Like [`Decimal::round_to_i64`], but CLAMPS to `i64::MIN`/`MAX`
@@ -1536,22 +2490,71 @@ impl Decimal {
     /// `Float` one. Lossy for precision beyond `f64`'s ~15-17 significant
     /// digits, same as MySQL's own conversion.
     pub fn to_f64(&self) -> f64 {
-        const POWERS_OF_TEN: [f64; 13] = [
-            1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12,
+        use crate::mydecimal::{add_float_word, parse_decimal_group};
+
+        const POWERS_OF_TEN: [f64; 19] = [
+            1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+            1e16, 1e17, 1e18,
         ];
-        if self.storage_scale == self.scale && self.digits.0.len() <= 12 {
-            // For this width, both integers are exactly representable. Go's
-            // short conversion rounds back to the same integer coefficient
-            // before dividing it by the power of ten.
-            let coefficient = self.digits.0.iter().fold(0_u64, |value, &digit| {
-                value * 10 + u64::from(digit - b'0')
-            });
-            let magnitude = coefficient as f64 / POWERS_OF_TEN[self.scale as usize];
-            return if self.negative { -magnitude } else { magnitude };
+
+        if self.scale > self.storage_scale {
+            if let Ok(packed) = self.to_my_decimal() {
+                return packed.to_float64().0;
+            }
+            return self.round_to_scale(self.scale as i32).to_f64();
         }
-        self.to_string()
-            .parse()
-            .expect("Decimal's own Display always produces valid float syntax")
+        let scale = self.scale as usize;
+        let hidden = self.scale != self.storage_scale;
+        let signed = |magnitude: f64| if self.negative { -magnitude } else { magnitude };
+        // For short decimals Go sums the stored base-1e9 words and then
+        // rounds in binary64. Rounding the displayed decimal first changes
+        // halfway cases and the sign of results that round to zero.
+        if let DecimalDigits::Inline { data, len } = &self.digits {
+            if *len <= 12 {
+                let split = INLINE_DECIMAL_DIGITS - DIGITS_PER_WORD;
+                let high = parse_decimal_group(&data[split - 3..split]);
+                let word = parse_decimal_group(&data[split..]);
+                let unit = POWERS_OF_TEN[scale];
+                if !hidden {
+                    let coefficient = i64::from(high) * 1_000_000_000 + i64::from(word);
+                    return signed(coefficient as f64 / unit);
+                }
+                if self.storage_scale == DIGITS_PER_WORD as u32 && self.integer_digits <= 3 {
+                    let value = add_float_word(f64::from(high), f64::from(word), 1e-9);
+                    return signed((value * unit).round() / unit);
+                }
+            }
+        }
+        let digits = self.digits.as_bytes();
+        let split = digits.len() - self.storage_scale as usize;
+        if hidden
+            && digits.len() <= 12
+            && usize::from(self.integer_digits) + self.storage_scale as usize <= 12
+        {
+            let packed = self.to_my_decimal().expect("short decimal fits MyDecimal");
+            return packed.to_float64().0;
+        }
+
+        let visible = &digits[..split + scale];
+        let round_up = digits.get(visible.len()).is_some_and(|&d| d >= b'5');
+        if visible.len() <= 18 {
+            let coefficient = short_coefficient(visible) + u64::from(round_up);
+            if hidden && coefficient == 0 {
+                return 0.0;
+            }
+            // An integer cast rounds once. For a fraction, dividing two
+            // exactly representable integers gives the correctly rounded f64.
+            if scale == 0 {
+                return signed(coefficient as f64);
+            }
+            if coefficient <= 1 << 53 {
+                return signed(coefficient as f64 / POWERS_OF_TEN[scale]);
+            }
+        }
+        if hidden && !round_up && visible.iter().all(|&d| d == b'0') {
+            return 0.0;
+        }
+        signed(parse_visible_float(visible, scale, round_up))
     }
 
     /// The EXACT mathematical ceiling (`ceiling: true`) or floor
@@ -1567,27 +2570,14 @@ impl Decimal {
     /// magnitude rounds up in the OPPOSITE direction from the value's own
     /// sign, i.e. `CEIL` truncates a negative value's magnitude while
     /// `FLOOR` rounds it up, and vice versa for a positive value).
+    #[inline]
     pub fn ceil_floor(&self, ceiling: bool) -> Decimal {
-        if self.storage_scale == 0 {
-            return Decimal::new(self.negative, self.digits.clone(), 0);
-        }
-        let split = self.digits.len() - self.storage_scale as usize;
-        let int_part = if split == 0 {
-            "0"
+        let mode = if ceiling != self.negative {
+            RoundMode::Ceiling
         } else {
-            &self.digits[..split]
+            RoundMode::Truncate
         };
-        let has_fraction = self.digits[split..].bytes().any(|b| b != b'0');
-        if !has_fraction {
-            return Decimal::new(self.negative, int_part.to_string(), 0);
-        }
-        let round_up_magnitude = ceiling != self.negative;
-        let digits = if round_up_magnitude {
-            digit_add(int_part, "1")
-        } else {
-            int_part.to_string()
-        };
-        Decimal::new(self.negative, digits, 0)
+        self.round_with_mode(0, mode)
     }
 
     /// Rounds to `target_scale` fractional digits, ties away from zero
@@ -1602,8 +2592,9 @@ impl Decimal {
     /// `calculateDecimal4RoundAndTruncate` in `builtin_math.go`, not
     /// assumed): `ROUND(3.14159, 100)` does not grow to 100 fractional
     /// digits.
+    #[inline]
     pub fn round_to_scale(&self, target_scale: i32) -> Decimal {
-        self.round_or_truncate_to_scale(target_scale, true)
+        self.round_with_mode(target_scale, RoundMode::HalfUp)
     }
 
     /// Ports `MyDecimal.Round(..., ModeCeiling)` exactly.
@@ -1612,51 +2603,18 @@ impl Decimal {
     /// current behavior rounds a non-zero discarded magnitude away from zero
     /// for both signs. This is distinct from [`Self::ceil_floor`], which owns
     /// SQL `CEIL`/`FLOOR` semantics.
+    #[inline]
     pub fn round_ceiling_to_scale(&self, target_scale: i32) -> Decimal {
-        let result_scale = target_scale.max(0) as u32;
-        let shift = self.storage_scale as i32 - target_scale;
-        if shift <= 0 {
-            let digits = pad_scale(&self.digits, self.storage_scale, result_scale);
-            return Decimal::new(self.negative, digits, result_scale);
-        }
-
-        let shift = shift as usize;
-        let mut digits = self.digits.clone();
-        if digits.len() <= shift {
-            digits = format!("{}{digits}", "0".repeat(shift + 1 - digits.len())).into();
-        }
-        let split = digits.len() - shift;
-        let kept = &digits[..split];
-        // Go's non-word-aligned `MyDecimal.Round` branch has a documented
-        // ceiling TODO and inspects only the first digit after the cut. The
-        // word-aligned branch scans every discarded word; preserve that
-        // source inconsistency instead of applying mathematical ceiling to
-        // the whole remainder in both cases.
-        let discarded_nonzero = if target_scale >= 0 && target_scale % DIGITS_PER_WORD as i32 == 0 {
-            digits[split..].bytes().any(|digit| digit != b'0')
-        } else {
-            digits
-                .as_bytes()
-                .get(split)
-                .is_some_and(|digit| *digit != b'0')
-        };
-        let mut kept = if discarded_nonzero {
-            digit_add(kept, "1")
-        } else {
-            kept.to_owned()
-        };
-        if target_scale < 0 {
-            kept.push_str(&"0".repeat((-target_scale) as usize));
-        }
-        Decimal::new(self.negative, kept, result_scale)
+        self.round_with_mode(target_scale, RoundMode::Ceiling)
     }
 
     /// Truncates (never rounds) to `target_scale` fractional digits
     /// (`ModeTruncate`), used by `TRUNCATE(decimal, frac)`. Same shape as
     /// [`Decimal::round_to_scale`] but the digit immediately past the cut is
     /// always dropped rather than inspected.
+    #[inline]
     pub fn truncate_to_scale(&self, target_scale: i32) -> Decimal {
-        self.round_or_truncate_to_scale(target_scale, false)
+        self.round_with_mode(target_scale, RoundMode::Truncate)
     }
 
     /// Fits this value into a `DECIMAL(precision, scale)` column: rounds to
@@ -1678,90 +2636,339 @@ impl Decimal {
         (significant_int as u32 <= int_budget).then_some(rounded)
     }
 
-    /// Shared digit-string implementation for [`Decimal::round_to_scale`] and
-    /// [`Decimal::truncate_to_scale`]: `target_scale >= self.scale` just
-    /// grows the fractional part with exact zeros (no digit is cut either
-    /// way). Otherwise the digits past the cut are dropped; `round` decides
-    /// whether the first dropped digit (`>= 5`) bumps the kept part by one.
-    /// A `target_scale` deep enough to cut every digit (including the
-    /// integer part) naturally falls out to `0` through the same digit math
-    /// MySQL special-cases explicitly (`int(d.digitsInt)+frac < 0` in
-    /// `MyDecimal.Round`) — no separate branch needed here.
-    fn round_or_truncate_to_scale(&self, target_scale: i32, round: bool) -> Decimal {
-        let result_scale = target_scale.max(0) as u32;
-        self.round_or_truncate_to_scale_with_storage(target_scale, round, result_scale)
-    }
-
-    fn round_or_truncate_to_scale_with_storage(
-        &self,
-        target_scale: i32,
-        round: bool,
-        storage_scale: u32,
-    ) -> Decimal {
-        let result_scale = target_scale.max(0) as u32;
-        let storage_scale = storage_scale.max(result_scale);
-        // Go `MyDecimal.Round`: `int(d.digitsInt)+frac < 0` is the zero
-        // decimal at once. Without it a huge negative scale (`ROUND(d,
-        // -8385959)`) would build millions of zero digits.
-        let int_len = self.digits.len().saturating_sub(self.storage_scale as usize);
-        let significant_int = self.digits[..int_len].trim_start_matches('0').len().max(1);
-        if (significant_int as i64) + i64::from(target_scale) < 0 {
-            return Decimal::new(false, "0".to_owned(), 0);
+    #[inline]
+    fn round_with_mode(&self, target_scale: i32, mode: RoundMode) -> Decimal {
+        let scale = target_scale.max(0) as u32;
+        let raw = self.digits.as_bytes();
+        let integer = raw.len() - self.storage_scale as usize;
+        let len = integer + scale as usize;
+        if target_scale >= 0 && scale >= self.storage_scale {
+            let negative = self.negative && (raw[0] != b'0' || significant_digits(raw) != 0);
+            let digits = match &self.digits {
+                DecimalDigits::Inline { data, len: old } if len == usize::from(*old) => {
+                    DecimalDigits::Inline {
+                        data: *data,
+                        len: *old,
+                    }
+                }
+                _ if raw == b"0" => DecimalDigits::zero(scale.max(1) as usize),
+                DecimalDigits::Inline { data, .. }
+                    if raw.len() <= 8 && len - raw.len() <= INLINE_DECIMAL_DIGITS - 8 =>
+                {
+                    let end = INLINE_DECIMAL_DIGITS - (len - raw.len());
+                    let mut out = [b'0'; INLINE_DECIMAL_DIGITS];
+                    out[end - 8..end].copy_from_slice(&data[INLINE_DECIMAL_DIGITS - 8..]);
+                    DecimalDigits::Inline {
+                        data: out,
+                        len: len as u8,
+                    }
+                }
+                _ => DecimalDigits::padded_prefix(raw, 0, None, len),
+            };
+            return Self::from_scaled_digits(negative, digits, scale, scale);
         }
-        let shift = self.storage_scale as i32 - target_scale;
-        if shift <= 0 {
-            let digits = pad_scale(&self.digits, self.storage_scale, storage_scale);
-            return Decimal::new_with_storage(self.negative, digits, result_scale, storage_scale);
+        let cut = integer as i64 + i64::from(target_scale);
+        if cut < 0 {
+            return Self::zero_with_storage(0, 0);
         }
-        let shift = shift as usize;
-        let mut digits = self.digits.clone();
-        if digits.len() <= shift {
-            digits = format!("{}{digits}", "0".repeat(shift + 1 - digits.len())).into();
-        }
-        let split = digits.len() - shift;
-        let int_part = &digits[..split];
-        let round_up = round && digits.as_bytes()[split] >= b'5';
-        let mut kept = if round_up {
-            digit_add(int_part, "1")
-        } else {
-            int_part.to_string()
+        let cut = cut as usize;
+        // Go checks every discarded word for ceiling only at nonnegative
+        // word boundaries. Its other ceiling path checks just the next digit.
+        let increment = match mode {
+            RoundMode::Truncate => false,
+            RoundMode::HalfUp => raw[cut] >= b'5',
+            RoundMode::Ceiling
+                if target_scale >= 0 && target_scale % DIGITS_PER_WORD as i32 == 0 =>
+            {
+                significant_digits(&raw[cut..]) != 0
+            }
+            RoundMode::Ceiling => raw[cut] != b'0',
         };
-        if target_scale < 0 {
-            kept.push_str(&"0".repeat((-target_scale) as usize));
+        // Inline digits are left padded with ASCII zeros. A short retained
+        // coefficient can move in one word, including its padding.
+        if let DecimalDigits::Inline { data, .. } = &self.digits {
+            if cut == len && cut <= 8 && raw.len() - cut <= INLINE_DECIMAL_DIGITS - 8 {
+                let end = INLINE_DECIMAL_DIGITS - (raw.len() - cut);
+                let mut word = u64::from_be_bytes(data[end - 8..end].try_into().unwrap());
+                if !increment || word as u8 != b'9' {
+                    word += u64::from(increment);
+                    let negative = self.negative && word != u64::from_be_bytes(*b"00000000");
+                    let mut data = [b'0'; INLINE_DECIMAL_DIGITS];
+                    data[INLINE_DECIMAL_DIGITS - 8..].copy_from_slice(&word.to_be_bytes());
+                    let digits = DecimalDigits::Inline {
+                        data,
+                        len: len.max(1) as u8,
+                    };
+                    return Self::from_scaled_digits(negative, digits, scale, scale);
+                }
+            }
         }
-        let digits = pad_scale(&kept, result_scale, storage_scale);
-        Decimal::new_with_storage(self.negative, digits, result_scale, storage_scale)
+        let prefix = &raw[..cut];
+        let (negative, digits) = if increment {
+            let digits = if let Some(i) = last_non_nine(prefix) {
+                DecimalDigits::padded_prefix(&prefix[..i], 0, Some(raw[i] + 1), len)
+            } else {
+                DecimalDigits::padded_prefix(b"1", 0, None, len + 1)
+            };
+            (self.negative, digits)
+        } else if prefix.is_empty() {
+            return Self::zero_with_storage(scale, scale);
+        } else {
+            let negative = self.negative && (prefix[0] != b'0' || significant_digits(prefix) != 0);
+            (negative, DecimalDigits::padded_prefix(prefix, 0, None, len))
+        };
+        Self::from_scaled_digits(negative, digits, scale, scale)
     }
 }
 
-/// Go `doAdd` decides an overflow from the leading base-1e9 word before it
-/// adds the remaining words. That heuristic intentionally over-reports for a
-/// full leading word of `999999999`, even when the exact result would still
-/// fit in nine words; preserving it is required for the source error/value
-/// pair at the fixed-word boundary.
-fn add_leading_word_overflow(left: &Decimal, right: &Decimal) -> bool {
-    let left_integer = left.digits.0.len() - left.storage_scale as usize;
-    let right_integer = right.digits.0.len() - right.storage_scale as usize;
-    if left_integer.max(right_integer) <= (CODEC_WORD_BUF_LEN - 1) * DIGITS_PER_WORD {
-        return false;
-    }
-    let left = MyDecimalWords::from_decimal(left);
-    let right = MyDecimalWords::from_decimal(right);
-    let left_words = digits_to_words(left.digits_int.max(0) as usize);
-    let right_words = digits_to_words(right.digits_int.max(0) as usize);
-    let leading = if left_words > right_words {
-        left.word_buf[0]
-    } else if right_words > left_words {
-        right.word_buf[0]
+// Up to 18 digits fit in u64 and consist of at most two base-1e9 groups.
+#[inline]
+fn short_coefficient(digits: &[u8]) -> u64 {
+    use crate::mydecimal::parse_decimal_group;
+
+    if digits.len() <= DIGITS_PER_WORD {
+        parse_decimal_group(digits) as u64
     } else {
-        left.word_buf[0].saturating_add(right.word_buf[0])
+        let (hi, lo) = digits.split_at(digits.len() - DIGITS_PER_WORD);
+        parse_decimal_group(hi) as u64 * 1_000_000_000 + parse_decimal_group(lo) as u64
+    }
+}
+
+// Convert once with the standard parser when the scaled coefficient cannot
+// be converted by a single exact division.
+fn parse_visible_float(visible: &[u8], scale: usize, round_up: bool) -> f64 {
+    let float = if scale == 0 && !round_up {
+        std::str::from_utf8(visible)
+            .expect("decimal digits are ASCII")
+            .parse()
+    } else {
+        // The standard parser handles midpoints and coefficients wider
+        // than a binary64 mantissa. One inline buffer fits a Go decimal.
+        let mut text = SmallVec::<[u8; 96]>::from_slice(visible);
+        if round_up {
+            if let Some(i) = last_non_nine(&text) {
+                text[i] += 1;
+                text[i + 1..].fill(b'0');
+            } else {
+                text.fill(b'0');
+                text.insert(0, b'1');
+            }
+        }
+        if scale != 0 {
+            text.insert(text.len() - scale, b'.');
+        }
+        std::str::from_utf8(&text)
+            .expect("decimal digits are ASCII")
+            .parse()
     };
-    // `doAdd` increments the destination word count when this leading
-    // word can carry.  That is only an overflow once the increment would
-    // exceed the fixed nine-word buffer; smaller values (for example,
-    // `999999999 + 1`) legitimately grow from one word to two.
-    let carry = leading > CODEC_POWERS10[DIGITS_PER_WORD] - 2;
-    left_words.max(right_words) + usize::from(carry) > CODEC_WORD_BUF_LEN
+    float.expect("decimal coefficient is valid float syntax")
+}
+
+// At most 81 digits fit in the product. Rounding the two coefficients
+// to full words separately needs at most ten groups.
+fn multiply_padded<'a>(
+    mut a: &'a [u8],
+    mut b: &'a [u8],
+    padding: usize,
+    storage: usize,
+) -> (DecimalDigits, bool) {
+    if a.len() < b.len() {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let width = a.len() + padding;
+    let len = width + b.len();
+    let mut left = [b'0'; 81];
+    let mut right = [b'0'; 45];
+    left[81 - width..81 - padding].copy_from_slice(a);
+    right[45 - b.len()..].copy_from_slice(b);
+    match digits_to_words(width) {
+        0..=5 => multiply_groups::<5, 5>(&left, &right, len, storage),
+        6 => multiply_groups::<6, 4>(&left, &right, len, storage),
+        7 => multiply_groups::<7, 3>(&left, &right, len, storage),
+        8 => multiply_groups::<8, 2>(&left, &right, len, storage),
+        _ => multiply_groups::<9, 1>(&left, &right, len, storage),
+    }
+}
+
+/// Multiply groups of nine digits. Each column accumulates at most five
+/// products less than 10^18, so a u64 holds the sum and its incoming carry.
+#[inline]
+fn multiply_groups<const L: usize, const R: usize>(
+    left: &[u8],
+    right: &[u8],
+    len: usize,
+    scale: usize,
+) -> (DecimalDigits, bool) {
+    const BASE: u64 = 1_000_000_000;
+    #[inline]
+    fn words<const N: usize>(digits: &[u8]) -> [u64; N] {
+        std::array::from_fn(|i| {
+            let end = digits.len() - i * DIGITS_PER_WORD;
+            crate::mydecimal::parse_decimal_group(&digits[end - DIGITS_PER_WORD..end]) as u64
+        })
+    }
+    let a = words::<L>(left);
+    let b = words::<R>(right);
+    // One more group than the result capacity handles partial words
+    // on both operands. High unused positions are leading zeros.
+    const GROUPS: usize = CODEC_WORD_BUF_LEN + 1;
+    let mut sums = [0u64; GROUPS];
+    for (i, x) in a.into_iter().enumerate() {
+        for (j, y) in b.into_iter().enumerate() {
+            sums[i + j] += x * y;
+        }
+    }
+    // Leave enough leading padding for an inline copy after removing
+    // fractional digits beyond Go's guard digit.
+    const PAD: usize = INLINE_DECIMAL_DIGITS - PRODUCT_WORD_SCALE;
+    let mut buffer = [b'0'; GROUPS * DIGITS_PER_WORD + PAD];
+    let data = &mut buffer[..((L + R) * DIGITS_PER_WORD + PAD).max(INLINE_DECIMAL_DIGITS)];
+    let mut carry = 0;
+    for (digits, sum) in data.rchunks_exact_mut(DIGITS_PER_WORD).zip(&sums[..L + R]) {
+        let word = sum + carry;
+        carry = word / BASE;
+        codec::write_word_digits((word % BASE) as u32, digits.try_into().unwrap());
+    }
+    debug_assert!(len <= (L + R) * DIGITS_PER_WORD);
+    // Only leading integer zeros affect the stored width. A tiny
+    // fraction can have dozens of initial zeros which must be retained.
+    let integer_end = data.len() - scale;
+    let mut start = data.len() - len;
+    while start < integer_end && data[start] == b'0' {
+        start += 1;
+    }
+    let nonzero = start < integer_end || sums[..L + R - 1].iter().any(|&sum| sum != 0);
+    let data = &data[..data.len() - scale.saturating_sub(PRODUCT_WORD_SCALE)];
+    let len = (data.len() - start).max(1);
+    let digits = if len <= INLINE_DECIMAL_DIGITS {
+        DecimalDigits::Inline {
+            data: *data.last_chunk().unwrap(),
+            len: len as u8,
+        }
+    } else {
+        DecimalDigits::Wide(data[data.len() - len..].into())
+    };
+    (digits, nonzero)
+}
+
+#[inline]
+fn combine_block(a: u64, b: u64, difference: bool, carry: &mut bool) -> u64 {
+    // Each ASCII digit has a bias of 48. Add another 150 for a
+    // combined bias of 246, so each byte carries at ten. Subtraction
+    // starts with carry set and uses the ordinary two's complement.
+    let b = if difference {
+        !b
+    } else {
+        b + 0x9696_9696_9696_9696
+    };
+    let (sum, overflow) = a.carrying_add(b, *carry);
+    *carry = overflow;
+    // Bytes are either 0..9 or 246..255. The latter have both high
+    // bits set and their low nibble exceeds the decimal digit by six.
+    let excess = (sum >> 5) & 0x0606_0606_0606_0606;
+    ((sum & 0x0f0f_0f0f_0f0f_0f0f) - excess) | 0x3030_3030_3030_3030
+}
+
+/// Read eight ASCII digits ending at `end`, padding either side with zeros.
+#[inline]
+fn decimal_block(digits: &[u8], end: isize) -> u64 {
+    if end >= 8 && end as usize <= digits.len() {
+        return u64::from_be_bytes(digits[end as usize - 8..end as usize].try_into().unwrap());
+    }
+    // A partial block of a long coefficient can be padded in a register.
+    const ZERO: u64 = u64::from_be_bytes(*b"00000000");
+    if end <= 0 || end - 8 >= digits.len() as isize {
+        return ZERO;
+    }
+    if digits.len() >= 8 {
+        if end < 8 {
+            let head = u64::from_be_bytes(*digits.first_chunk().unwrap()) ^ ZERO;
+            return ZERO ^ (head >> ((8 - end) * 8));
+        }
+        let tail = u64::from_be_bytes(*digits.last_chunk().unwrap()) ^ ZERO;
+        return ZERO ^ (tail << ((end as usize - digits.len()) * 8));
+    }
+    let mut block = [b'0'; 8];
+    let start = (end - 8).max(0) as usize;
+    let stop = (end.max(0) as usize).min(digits.len());
+    if stop > start {
+        let offset = (8 - end).max(0) as usize;
+        block[offset..offset + stop - start].copy_from_slice(&digits[start..stop]);
+    }
+    u64::from_be_bytes(block)
+}
+
+/// Integer allocation in Go doDivMod, after skipping leading zeroes.
+fn division_integer_words(left: &Decimal, right: &Decimal) -> usize {
+    let leading = |value: &Decimal| {
+        let digits = value.digits.as_bytes();
+        let skip = digits.iter().take_while(|&&d| d == b'0').count();
+        let digits = &digits[skip..];
+        let integer = digits.len() as isize - value.storage_scale as isize;
+        let width = (integer - 1).rem_euclid(DIGITS_PER_WORD as isize) as usize + 1;
+        let n = width.min(digits.len());
+        let word = crate::mydecimal::parse_decimal_group(&digits[..n]) * CODEC_POWERS10[width - n];
+        (integer, word)
+    };
+    let (a, x) = leading(left);
+    let (b, y) = leading(right);
+    digits_to_words((a - b + isize::from(x >= y)).max(0) as usize)
+}
+
+/// Go doAdd reserves room for carry from the leading base-1e9 word.
+fn addition_integer_words(left: &Decimal, right: &Decimal) -> usize {
+    let a = left.digits.as_bytes();
+    let b = right.digits.as_bytes();
+    let left_width = a.len() - left.storage_scale as usize;
+    let right_width = b.len() - right.storage_scale as usize;
+    let width = left_width.max(right_width);
+    // Without integer digits, Go tests the first fractional word instead.
+    // A single integer digit can also be a placeholder for zero.
+    if width != 1 {
+        let reserved = usize::from(left.integer_digits.max(right.integer_digits));
+        let words = digits_to_words(width.max(reserved));
+        // A partial or reserved leading word cannot carry. With a full
+        // leading word, the two first digits often decide the carry check.
+        if !width.is_multiple_of(DIGITS_PER_WORD) || reserved > width {
+            return words;
+        }
+        let first = a[0] + b[0] - 2 * b'0';
+        if first < 9 {
+            return words;
+        }
+        if first > 9 && left_width == right_width {
+            return words + 1;
+        }
+    }
+    let leading = |d: &Decimal| {
+        let digits = d.digits.as_bytes();
+        let integer = digits.len() - d.storage_scale as usize;
+        let words = digits_to_words(usize::from(d.integer_digits));
+        if words > digits_to_words(integer) || (words == 0 && d.storage_scale == 0) {
+            (words, 0)
+        } else if integer == 0 {
+            let n = digits.len().min(DIGITS_PER_WORD);
+            (
+                0,
+                crate::mydecimal::parse_decimal_group(&digits[..n])
+                    * CODEC_POWERS10[DIGITS_PER_WORD - n],
+            )
+        } else {
+            let n = (integer - 1) % DIGITS_PER_WORD + 1;
+            (
+                digits_to_words(integer),
+                crate::mydecimal::parse_decimal_group(&digits[..n]),
+            )
+        }
+    };
+    let (a, x) = leading(left);
+    let (b, y) = leading(right);
+    let head = match a.cmp(&b) {
+        Ordering::Greater => x,
+        Ordering::Less => y,
+        Ordering::Equal => x + y,
+    };
+    a.max(b) + usize::from(head >= CODEC_POWERS10[DIGITS_PER_WORD] - 1)
 }
 
 impl std::fmt::Display for Decimal {
@@ -1773,28 +2980,17 @@ impl std::fmt::Display for Decimal {
         // declared `resultFrac` when it becomes a SQL value. Keep that
         // presentation rounding out of the stored payload: an enclosing AVG
         // must still consume the hidden digits.
-        if self.storage_scale > self.scale {
-            return write!(
-                f,
-                "{}",
-                self.round_or_truncate_to_scale(self.scale as i32, true)
-            );
+        if self.storage_scale != self.scale {
+            let mut scale = self.scale;
+            if self.storage_scale < scale {
+                // MyDecimal.String grows the scale only as far as the
+                // remaining fractional words allow.
+                let words = digits_to_words(usize::from(self.integer_digits));
+                scale = scale.min(((CODEC_WORD_BUF_LEN - words) * DIGITS_PER_WORD) as u32);
+            }
+            return self.round_to_scale(scale as i32).write_digits(f, 0);
         }
-        let sign = if self.negative { "-" } else { "" };
-        if self.scale == 0 {
-            let split = self.digits.len() - self.storage_scale as usize;
-            let int_part = if split == 0 {
-                "0"
-            } else {
-                &self.digits[..split]
-            };
-            return write!(f, "{sign}{int_part}");
-        }
-        let split = self.digits.len() - self.storage_scale as usize;
-        let int_part = &self.digits[..split];
-        let int_part = if int_part.is_empty() { "0" } else { int_part };
-        let frac_end = split + self.scale as usize;
-        write!(f, "{sign}{int_part}.{}", &self.digits[split..frac_end])
+        self.write_digits(f, 0)
     }
 }
 
@@ -1894,11 +3090,6 @@ fn cmp_magnitude(
 /// Right-pads an unsigned digit string with trailing zero digits to extend it
 /// from `scale` to `target` fractional digits — exact, since a trailing
 /// fractional zero never changes the value.
-fn pad_scale(digits: &str, scale: u32, target: u32) -> String {
-    let mut s = digits.to_string();
-    s.push_str(&"0".repeat((target - scale) as usize));
-    s
-}
 
 /// MyDecimal stores fractional digits in base-1e9 words. A division result's
 /// hidden arithmetic precision therefore rounds up to a whole nine-digit word
@@ -1910,8 +3101,13 @@ fn word_scale(scale: u32) -> u32 {
 /// Applies Go `DecimalDiv`'s nine-word result bound after the digit-string
 /// arithmetic has produced its exact value. The fraction words left in
 /// the source's fixed buffer also limit its rendered scale.
-fn bound_decimal_codec_result(value: Decimal) -> (Decimal, Option<DecimalCodecWarning>) {
-    if value.is_zero() {
+#[inline]
+fn bound_decimal_codec_result(
+    value: Decimal,
+    reserved: usize,
+) -> (Decimal, Option<DecimalCodecWarning>) {
+    // Splitting 72 digits at any decimal point needs at most nine words.
+    if value.digits.len() <= (CODEC_WORD_BUF_LEN - 1) * DIGITS_PER_WORD || value.is_zero() {
         return (value, None);
     }
     let split = value
@@ -1919,7 +3115,7 @@ fn bound_decimal_codec_result(value: Decimal) -> (Decimal, Option<DecimalCodecWa
         .len()
         .saturating_sub(value.storage_scale as usize);
     let integer_digits = value.digits[..split].trim_start_matches('0').len();
-    let words_int = digits_to_words(integer_digits);
+    let words_int = digits_to_words(integer_digits).max(reserved);
     let words_frac = digits_to_words(value.storage_scale as usize);
     let (_, fixed_frac, warning) = fix_word_cnt_error(words_int, words_frac);
     match warning {
@@ -1958,14 +3154,6 @@ fn pad_equal(a: &str, b: &str) -> (String, String) {
     (format!("{a:0>len$}"), format!("{b:0>len$}"))
 }
 
-/// Numerically compares two unsigned decimal digit strings of possibly
-/// different lengths (equal-length numeral strings compare lexicographically
-/// = numerically).
-fn digit_cmp(a: &str, b: &str) -> Ordering {
-    let (a, b) = pad_equal(a, b);
-    a.cmp(&b)
-}
-
 /// Adds two unsigned decimal digit strings (schoolbook, with carry).
 fn digit_add(a: &str, b: &str) -> String {
     let (a, b) = pad_equal(a, b);
@@ -1981,51 +3169,6 @@ fn digit_add(a: &str, b: &str) -> String {
     }
     out.reverse();
     String::from_utf8(out).expect("digits are ASCII")
-}
-
-/// Subtracts unsigned `b` from unsigned `a`, assuming `a >= b` (the caller
-/// compares magnitudes first via `digit_cmp` and picks the operand order).
-fn digit_sub(a: &str, b: &str) -> String {
-    let (a, b) = pad_equal(a, b);
-    let mut out = Vec::with_capacity(a.len());
-    let mut borrow = 0i8;
-    for (x, y) in a.bytes().rev().zip(b.bytes().rev()) {
-        let mut diff = (x as i8 - b'0' as i8) - (y as i8 - b'0' as i8) - borrow;
-        if diff < 0 {
-            diff += 10;
-            borrow = 1;
-        } else {
-            borrow = 0;
-        }
-        out.push(b'0' + diff as u8);
-    }
-    out.reverse();
-    String::from_utf8(out).expect("digits are ASCII")
-}
-
-fn add_decimal_words(left: i32, right: i32, carry: i32) -> (i32, i32) {
-    let base = CODEC_POWERS10[DIGITS_PER_WORD];
-    let sum = left + right + carry;
-    if sum >= base {
-        (sum - base, 1)
-    } else {
-        (sum, 0)
-    }
-}
-
-fn add_two_decimal_words(left: i32, right: i32, carry: i32) -> (i32, i32) {
-    let base = i64::from(CODEC_POWERS10[DIGITS_PER_WORD]);
-    let mut sum = i64::from(left) + i64::from(right) + i64::from(carry);
-    let mut next_carry = 0;
-    if sum >= base {
-        next_carry = 1;
-        sum -= base;
-    }
-    if sum >= base {
-        next_carry += 1;
-        sum -= base;
-    }
-    (sum as i32, next_carry)
 }
 
 /// Multiplies two unsigned decimal digit strings (schoolbook long
@@ -2118,17 +3261,25 @@ fn parse_mysql_exponent(text: &str) -> (i64, Option<DecimalParseError>) {
     )
 }
 
+#[inline]
 fn scaled_u128(digits: &DecimalDigits, shift: u32) -> Option<u128> {
-    let magnitude = digits.unsigned_coefficient()?;
-    if shift == 0 {
-        Some(magnitude)
+    scale_unsigned(digits.unsigned_coefficient()?, shift)
+}
+
+#[inline]
+fn scale_unsigned(magnitude: u128, shift: u32) -> Option<u128> {
+    let power = if shift <= DIGITS_PER_WORD as u32 {
+        CODEC_POWERS10[shift as usize] as u128
+    } else if shift == 18 {
+        1_000_000_000_000_000_000
     } else {
-        magnitude.checked_mul(10_u128.checked_pow(shift)?)
-    }
+        10_u128.checked_pow(shift)?
+    };
+    magnitude.checked_mul(power)
 }
 
 fn scaled_big_uint(digits: &DecimalDigits, shift: u32) -> BigUint {
-    let value = BigUint::parse_bytes(&digits.0, 10).expect("unsigned decimal digits");
+    let value = BigUint::parse_bytes(digits.as_bytes(), 10).expect("unsigned decimal digits");
     if shift == 0 {
         value
     } else {
@@ -2136,9 +3287,271 @@ fn scaled_big_uint(digits: &DecimalDigits, shift: u32) -> BigUint {
     }
 }
 
+/// Parse two complete base-1e9 groups of ASCII digits.
+#[inline]
+fn parse_digit_pair(digits: &[u8]) -> u128 {
+    let high = crate::mydecimal::parse_decimal_group(&digits[..DIGITS_PER_WORD]) as u64;
+    let low = crate::mydecimal::parse_decimal_group(&digits[DIGITS_PER_WORD..]) as u64;
+    u128::from(high * 1_000_000_000 + low)
+}
+
+/// Equal coefficients cancel. If normalized coefficients of equal length
+/// share more than `shift` leading digits, |a-b| * 10^shift < b. The
+/// truncated quotient is then 10^shift or the preceding integer.
+#[inline]
+fn near_unit_quotient(a: &[u8], b: &[u8], shift: usize, scale: usize) -> Option<DecimalDigits> {
+    if a.len() != b.len() || a[0] != b[0] {
+        return None;
+    }
+    let smaller = if a == b {
+        false
+    } else if shift > 0 && shift < a.len() && b[0] != b'0' && a[..=shift] == b[..=shift] {
+        a < b
+    } else {
+        return None;
+    };
+    let mut data = [b'0'; COEFFICIENT_CAPACITY];
+    let pos = data.len() - shift;
+    if smaller {
+        data[pos..].fill(b'9');
+    } else {
+        data[pos - 1] = b'1';
+    }
+    let len = (shift + usize::from(!smaller)).max(scale);
+    Some(DecimalDigits::from_padded_buffer(&data, len, scale as u32))
+}
+
+/// A short quotient of wide coefficients often depends only on their
+/// prefixes. Bound the omitted tails by one unit of the last retained
+/// digit and use the shortcut only if both bounds prove the same quotient.
+fn prefix_quotient(a: &[u8], b: &[u8], shift: u32) -> Option<u128> {
+    const WIDTH: usize = 2 * DIGITS_PER_WORD;
+    if b[0] == b'0' {
+        return None;
+    }
+    let exponent = (a.len() + shift as usize).checked_sub(b.len());
+    let Some(exponent) = exponent else {
+        // A shorter numerator is smaller than a normalized denominator.
+        return Some(0);
+    };
+    if exponent >= WIDTH || a.len() < WIDTH || b.len() < WIDTH {
+        return None;
+    }
+    let x = parse_digit_pair(&a[..WIDTH]);
+    let y = parse_digit_pair(&b[..WIDTH]);
+    let factor = if exponent <= DIGITS_PER_WORD {
+        CODEC_POWERS10[exponent] as u128
+    } else {
+        1_000_000_000 * CODEC_POWERS10[exponent - DIGITS_PER_WORD] as u128
+    };
+    // x * factor / (y + 1) <= exact ratio < (x + 1) * factor / y.
+    // Both cross-products have at most 36 digits and fit in u128.
+    let numerator = x * factor;
+    let quotient = numerator / (y + 1);
+    ((quotient + 1) * y >= numerator + factor).then_some(quotient)
+}
+
+/// One long-division step for a divisor below 2^127. Bring down
+/// `word < base <= 10^9` and return the next quotient word.
+#[inline]
+fn divide_step(remainder: &mut u128, right: u128, base: u64, word: u64) -> u64 {
+    let cut = (128 - right.leading_zeros()).saturating_sub(34);
+    let divisor = (right >> cut) as u64;
+    // If bits were discarded, round the dividend up and divisor down.
+    // Since divisor >= 2^33, the excess in the ratio is less than
+    // 2 * base / divisor < 1. The trial is at most one high.
+    let upper = (*remainder >> cut) as u64 * base + if cut == 0 { word } else { base };
+    let mut next = upper / divisor;
+    // The products can overflow, but their difference is in (-right,
+    // right). A wrapped negative difference is distinguishable because
+    // right < 2^127.
+    *remainder = remainder
+        .wrapping_mul(u128::from(base))
+        .wrapping_add(u128::from(word))
+        .wrapping_sub(right.wrapping_mul(u128::from(next)));
+    if *remainder >= right {
+        next -= 1;
+        *remainder = remainder.wrapping_add(right);
+    }
+    next
+}
+
+/// Append quotient digits when only the scaled numerator exceeds u128.
+fn extend_quotient(left: u128, right: u128, mut shift: u32) -> Option<u128> {
+    if right >= 1 << 127 {
+        return None;
+    }
+    let mut quotient = left / right;
+    let mut remainder = left % right;
+    while shift != 0 {
+        let step = shift.min(DIGITS_PER_WORD as u32);
+        let base = CODEC_POWERS10[step as usize] as u64;
+        let next = divide_step(&mut remainder, right, base, 0);
+        quotient = quotient
+            .checked_mul(u128::from(base))?
+            .checked_add(u128::from(next))?;
+        shift -= step;
+    }
+    Some(quotient)
+}
+
+/// Divide a wide numerator by a divisor of up to four words. The input and
+/// quotient use the same right-aligned buffer of decimal words.
+fn divide_wide(a: &[u8], right: u128, shift: usize) -> DecimalDigits {
+    const WIDTH: usize = CODEC_WORD_BUF_LEN * DIGITS_PER_WORD;
+    let mut data = [b'0'; WIDTH];
+    let start = WIDTH - shift - a.len();
+    data[start..WIDTH - shift].copy_from_slice(a);
+    let mut remainder = 0;
+    let mut first = WIDTH;
+    for (i, digits) in data
+        .chunks_exact_mut(DIGITS_PER_WORD)
+        .enumerate()
+        .skip(start / DIGITS_PER_WORD)
+    {
+        let word = crate::mydecimal::parse_decimal_group(digits) as u64;
+        let next = divide_step(&mut remainder, right, 1_000_000_000, word) as u32;
+        if first == WIDTH {
+            if next == 0 {
+                continue;
+            }
+            first = (i + 1) * DIGITS_PER_WORD - (next.ilog10() as usize + 1);
+        }
+        codec::write_word_digits(next, digits.try_into().unwrap());
+    }
+    if first == WIDTH {
+        DecimalDigits::zero(1)
+    } else {
+        DecimalDigits::from_slice(&data[first..])
+    }
+}
+
+#[inline]
+fn wide_remainder(
+    left: &DecimalDigits,
+    right: &DecimalDigits,
+    aligned: bool,
+) -> Option<DecimalDigits> {
+    if !aligned || left.len() <= 2 * DIGITS_PER_WORD {
+        return None;
+    }
+    let a = left.as_bytes();
+    let b = right.as_bytes();
+    // With a short divisor and a long quotient, discard each quotient
+    // word as it is produced. Four divisor words fit below 2^127.
+    if b.len() <= 4 * DIGITS_PER_WORD
+        && (b.len() <= 2 * DIGITS_PER_WORD || a.len() >= b.len() + DIGITS_PER_WORD)
+    {
+        if a.len() <= 4 * DIGITS_PER_WORD {
+            return None;
+        }
+        let divisor = right.unsigned_coefficient()?;
+        let mut remainder = 0;
+        for digits in a.chunks(DIGITS_PER_WORD) {
+            let word = crate::mydecimal::parse_decimal_group(digits) as u64;
+            divide_step(
+                &mut remainder,
+                divisor,
+                CODEC_POWERS10[digits.len()] as u64,
+                word,
+            );
+        }
+        return Some(DecimalDigits::from_unsigned(remainder));
+    }
+    const WIDTH: usize = CODEC_WORD_BUF_LEN * DIGITS_PER_WORD;
+    const BASE: u64 = 1_000_000_000;
+    if a.len() > WIDTH || b.len() > a.len() {
+        return None;
+    }
+    if b[0] == b'0' || a.len() - b.len() >= DIGITS_PER_WORD {
+        return None;
+    }
+    // The same bounds as prefix_quotient suffice with one leading
+    // word here. With at most eight extra digits, q is below BASE.
+    let x = crate::mydecimal::parse_decimal_group(&a[..DIGITS_PER_WORD]) as u64;
+    let y = crate::mydecimal::parse_decimal_group(&b[..DIGITS_PER_WORD]) as u64;
+    let factor = CODEC_POWERS10[a.len() - b.len()] as u64;
+    let numerator = x * factor;
+    let q = numerator / (y + 1);
+    if (q + 1) * y < numerator + factor {
+        return None;
+    }
+    // Subtract q * b, one base-1e9 word at a time. Adding q
+    // units of BASE before each subtraction keeps the intermediate
+    // unsigned. The borrow into the next word is at most q.
+    #[inline]
+    fn subtract<const N: usize>(
+        a: &[u8; N],
+        b: &[u8; N],
+        q: u64,
+        width: usize,
+    ) -> ([u8; N], usize) {
+        let mut borrow = 0;
+        let mut data = [b'0'; N];
+        for i in (0..N / DIGITS_PER_WORD).rev() {
+            let range = i * DIGITS_PER_WORD..(i + 1) * DIGITS_PER_WORD;
+            let x = crate::mydecimal::parse_decimal_group(&a[range.clone()]) as u64;
+            let y = crate::mydecimal::parse_decimal_group(&b[range.clone()]) as u64;
+            let diff = x + q * (BASE - y) - borrow;
+            borrow = q - diff / BASE;
+            codec::write_word_digits((diff % BASE) as u32, (&mut data[range]).try_into().unwrap());
+        }
+        debug_assert_eq!(borrow, 0);
+        let mut first = N - width;
+        while first < N - 1 && data[first] == b'0' {
+            first += 1;
+        }
+        (data, N - first)
+    }
+    if let (DecimalDigits::Inline { data: a, .. }, DecimalDigits::Inline { data: b, len }) =
+        (left, right)
+    {
+        let (data, len) = subtract(a, b, q, usize::from(*len));
+        Some(DecimalDigits::Inline {
+            data,
+            len: len as u8,
+        })
+    } else {
+        let (data, len) = subtract(
+            &left.padded::<WIDTH>(),
+            &right.padded::<WIDTH>(),
+            q,
+            b.len(),
+        );
+        Some(DecimalDigits::from_slice(&data[WIDTH - len..]))
+    }
+}
+
+#[inline]
 fn scaled_quotient(a: &DecimalDigits, b: &DecimalDigits, shift: u32) -> DecimalDigits {
-    if let (Some(left), Some(right)) = (scaled_u128(a, shift), b.unsigned_coefficient()) {
-        return DecimalDigits::from_unsigned(left / right);
+    if a.len() > 18 || b.len() > 18 {
+        if let Some(value) = prefix_quotient(a.as_bytes(), b.as_bytes(), shift) {
+            return DecimalDigits::from_unsigned(value);
+        }
+    }
+    if a.len() > 4 * DIGITS_PER_WORD
+        && b.len() <= 4 * DIGITS_PER_WORD
+        && a.len() + shift as usize <= CODEC_WORD_BUF_LEN * DIGITS_PER_WORD
+    {
+        // A nonzero divisor of at most 36 digits always fits below 2^127.
+        return divide_wide(
+            a.as_bytes(),
+            b.unsigned_coefficient().unwrap(),
+            shift as usize,
+        );
+    }
+    if let (Some(left), Some(right)) = (a.unsigned_coefficient(), b.unsigned_coefficient()) {
+        if let Some(scaled) = scale_unsigned(left, shift) {
+            let quotient = if scaled <= u128::from(u64::MAX) && right <= u128::from(u64::MAX) {
+                (scaled as u64 / right as u64) as u128
+            } else {
+                scaled / right
+            };
+            return DecimalDigits::from_unsigned(quotient);
+        }
+        if let Some(quotient) = extend_quotient(left, right, shift) {
+            return DecimalDigits::from_unsigned(quotient);
+        }
     }
     let quotient = scaled_big_uint(a, shift) / scaled_big_uint(b, 0);
     quotient.to_str_radix(10).into()
@@ -2152,3 +3565,214 @@ use codec::{
 };
 
 pub use codec::{decimal_bin_size, DecimalCodecError, DecimalCodecFailure, DecimalCodecWarning};
+
+#[cfg(test)]
+mod tests {
+    use crate::{CoreTime, MySqlDuration, Time, TimeType};
+
+    #[test]
+    fn wide_sign_copies_preserve_the_input_and_check_the_leading_word() {
+        use super::Decimal;
+        use crate::DecimalError;
+
+        let fraction = "9".repeat(72);
+        let partial =
+            Decimal::from_literal(&format!("-99999999.{fraction}")).with_declared_shape(80, 72);
+        let positive = partial.checked_abs().unwrap();
+        assert_eq!(positive, partial.negate());
+        assert_eq!(positive.declared_shape(), None);
+        assert_eq!(partial.declared_shape(), Some((80, 72)));
+        assert!(partial.is_negative());
+        assert_eq!(positive.storage_string(), format!("99999999.{fraction}"));
+        let full = Decimal::from_literal(&format!("-999999999.{fraction}"));
+        assert_eq!(full.checked_abs(), Err(DecimalError::Truncated));
+        let integer = Decimal::from_literal(&format!("-{}", "9".repeat(81)));
+        assert_eq!(integer.checked_abs(), Err(DecimalError::Overflow));
+    }
+
+    #[test]
+    fn aligned_decimal_arithmetic_preserves_word_and_scale_boundaries() {
+        use super::Decimal;
+
+        for len in [17, 18, 27, 31, 32, 33, 36, 44, 45] {
+            let nines = "9".repeat(len);
+            let a = Decimal::from_literal(&nines);
+            let one = Decimal::from_int(1);
+            let (sum, warning) = a.add_mysql(&one);
+            assert_eq!(warning, None);
+            assert_eq!(sum.storage_string(), format!("1{}", "0".repeat(len)));
+            assert_eq!(sum.sub_mysql(&one).0, a);
+
+            // Keep all fractional digits on borrow and on cancellation.
+            let a = Decimal::from_literal(&format!("0.{nines}"));
+            let b = Decimal::from_literal(&format!("0.{}8", &nines[1..]));
+            let (difference, warning) = b.sub_mysql(&a);
+            assert_eq!(warning, None);
+            assert_eq!(
+                difference.storage_string(),
+                format!("-0.{}1", "0".repeat(len - 1))
+            );
+            assert_eq!(a.sub_mysql(&a).0.storage_scale(), len as u32);
+        }
+
+        // Go reserves a carry word even if the low word does not carry.
+        let a = Decimal::from_literal("499999999000000000");
+        let b = Decimal::from_literal("500000000000000000");
+        assert_eq!(a.add_mysql(&b).0.integer_digits, 27);
+        assert_eq!(a.add_mysql(&a).0.integer_digits, 18);
+    }
+
+    #[test]
+    fn decimal_arithmetic_aligns_different_scales() {
+        use super::Decimal;
+
+        for width in [17, 18, 32, 33, 45, 46, 64] {
+            let whole = "9".repeat(width / 2);
+            let frac = "9".repeat(width - width / 2);
+            let a = Decimal::from_literal(&whole);
+            let b = Decimal::from_literal(&format!("0.{frac}"));
+            assert_eq!(
+                a.add_mysql(&b).0.storage_string(),
+                format!("{whole}.{frac}")
+            );
+            let expected = format!("{}8.{}1", &whole[1..], "0".repeat(frac.len() - 1));
+            assert_eq!(a.sub_mysql(&b).0.storage_string(), expected);
+            assert_eq!(b.sub_mysql(&a).0.storage_string(), format!("-{expected}"));
+        }
+
+        // Unbounded addition can retain both complete inline coefficients.
+        let digits = "8".repeat(45);
+        let a = Decimal::from_literal(&digits);
+        let b = Decimal::from_literal(&format!(".{digits}"));
+        assert_eq!(a.add(&b).storage_string(), format!("{digits}.{digits}"));
+
+        // Go tests the leading fractional word before adding lower words.
+        let a = Decimal::from_literal(".499999999000000000");
+        for (b, reserved) in [(".4", 0), (".5", 9), (".6", 9)] {
+            assert_eq!(
+                a.add_mysql(&Decimal::from_literal(b)).0.integer_digits,
+                reserved
+            );
+        }
+    }
+
+    #[test]
+    fn decimal_blocks_pad_both_ends_with_ascii_zeros() {
+        let digits = b"12345678901234567";
+        for len in 1..=digits.len() {
+            for end in -1..=len as isize + 8 {
+                let mut expected = [b'0'; 8];
+                for (i, digit) in expected.iter_mut().enumerate() {
+                    if let Some(&v) = digits[..len].get((end - 8 + i as isize) as usize) {
+                        *digit = v;
+                    }
+                }
+                assert_eq!(
+                    super::decimal_block(&digits[..len], end).to_be_bytes(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn division_reserves_space_for_tied_leading_words() {
+        use super::{Decimal, DecimalCodecWarning};
+        let a = Decimal::from_literal("3.516068883976753523184191510174471524");
+        let b = Decimal::from_literal("-3.516068883976753523184191510174471525");
+        let (q, warning) = a.div_mysql_with_warning(&b, 4).unwrap();
+        assert_eq!(warning, Some(DecimalCodecWarning::Truncated));
+        assert_eq!(
+            q.storage_string(),
+            "-0.999999999999999999999999999999999999715591465071361924883882154312339597"
+        );
+    }
+
+    #[test]
+    fn division_of_close_coefficients_retains_both_scales() {
+        use super::Decimal;
+        let a = Decimal::from_literal("123456789012345678901");
+        let b = Decimal::from_literal("123456789012345678902");
+        let c = Decimal::from_literal("-123456789012.345678901");
+        for (x, y, expected) in [
+            (&a, &b, "0.999999999"),
+            (&b, &a, "1.000000000"),
+            (&c, &a, "-0.000000001000000000"),
+            (&a, &c, "-1000000000.000000000000000000"),
+        ] {
+            let (q, warning) = x.div_mysql_with_warning(y, 4).unwrap();
+            assert_eq!(warning, None);
+            assert_eq!(q.storage_string(), expected);
+        }
+    }
+
+    #[test]
+    fn integer_quotients_keep_the_full_fraction_word() {
+        use super::Decimal;
+        let large = 999_999_999_999_999_999;
+        for (a, b, stored, shown) in [
+            (-1, large, "0.000000000", "0.0000"),
+            (-2, 999_999_999, "-0.000000002", "0.0000"),
+            (
+                large,
+                1,
+                "999999999999999999.000000000",
+                "999999999999999999.0000",
+            ),
+        ] {
+            let (value, warning) = Decimal::from_int(a)
+                .div_mysql_with_warning(&Decimal::from_int(b), 4)
+                .unwrap();
+            assert_eq!(warning, None);
+            assert_eq!(value.storage_string(), stored);
+            assert_eq!(value.to_string(), shown);
+        }
+    }
+
+    #[test]
+    fn compact_decimal_width_at_integer_boundaries() {
+        use super::Decimal;
+        for base in [2_u64, 10] {
+            let mut power = 1_u64;
+            loop {
+                for value in [power - 1, power, power + 1, u64::MAX] {
+                    let dec = Decimal::from_uint(value);
+                    let digits = value.to_string();
+                    assert_eq!(dec.coefficient_digits(), digits);
+                    assert_eq!(usize::from(dec.integer_digits), digits.len());
+                }
+                let Some(next) = power.checked_mul(base) else {
+                    break;
+                };
+                power = next;
+            }
+        }
+        let dec = Decimal::from_scaled_i128(-i128::from(u64::MAX), 21);
+        assert_eq!(dec.to_string(), "-0.018446744073709551615");
+    }
+
+    #[test]
+    fn temporal_numbers_preserve_literal_width_and_truncate_fractions() {
+        let core = CoreTime::from_date(1, 2, 3, 4, 5, 6, 1_023_456);
+        let date = Time::new(core, TimeType::Date, 0).unwrap();
+        let timestamp = Time::new(core, TimeType::Timestamp, 3).unwrap();
+        for (number, width, text) in [
+            (date.to_number(), 8, "10203"),
+            (timestamp.to_number(), 14, "10203040506.102"),
+            (
+                MySqlDuration::from_raw_parts(-1_999, 6).to_number(),
+                6,
+                "-0.000001",
+            ),
+            (
+                MySqlDuration::from_raw_parts(-1_999, 3).to_number(),
+                6,
+                "0.000",
+            ),
+            (MySqlDuration::maximum(0).unwrap().to_number(), 7, "8385959"),
+        ] {
+            assert_eq!(number.integer_digits, width);
+            assert_eq!(number.to_string(), text);
+        }
+    }
+}

@@ -18,6 +18,7 @@
 //! two structural adaptations (the warning bridge, and `CurrentTime`
 //! returning an instant).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -219,8 +220,8 @@ struct EvalCtxState {
     current_db: String,
     current_time: Arc<TimeOnce>,
     max_allowed_packet: u64,
-    enable_redact_log: String,
-    default_week_format_mode: String,
+    enable_redact_log: Cow<'static, str>,
+    default_week_format_mode: Cow<'static, str>,
     div_precision_increment: i64,
     param_list: Vec<Datum>,
     user_vars: Arc<dyn UserVarsReader + Send + Sync>,
@@ -292,7 +293,7 @@ pub fn with_max_allowed_packet(size: u64) -> EvalCtxOption {
 #[must_use]
 pub fn with_default_week_format_mode(mode: impl Into<String>) -> EvalCtxOption {
     let mode = mode.into();
-    EvalCtxOption::new(move |state| state.default_week_format_mode = mode)
+    EvalCtxOption::new(move |state| state.default_week_format_mode = Cow::Owned(mode))
 }
 
 /// Go `WithDivPrecisionIncrement`: the value of `div_precision_increment`.
@@ -330,7 +331,7 @@ pub fn with_param_list(params: &[Datum]) -> EvalCtxOption {
 #[must_use]
 pub fn with_enable_redact_log(enable_redact_log: impl Into<String>) -> EvalCtxOption {
     let enable_redact_log = enable_redact_log.into();
-    EvalCtxOption::new(move |state| state.enable_redact_log = enable_redact_log)
+    EvalCtxOption::new(move |state| state.enable_redact_log = Cow::Owned(enable_redact_log))
 }
 
 /// Go `WithUserVarsReader`.
@@ -344,7 +345,8 @@ pub fn with_user_vars_reader(vars: Arc<dyn UserVarsReader + Send + Sync>) -> Eva
 /// contract at first use.
 #[must_use]
 pub fn default_sql_mode() -> SqlMode {
-    get_sql_mode(DefaultSQLMode).expect("mysql.DefaultSQLMode always parses")
+    static MODE: std::sync::OnceLock<SqlMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| get_sql_mode(DefaultSQLMode).expect("mysql.DefaultSQLMode always parses"))
 }
 
 /// Go `EvalContext`: a static context for expression evaluation. "Static"
@@ -388,8 +390,8 @@ impl EvalContext {
             current_db: String::new(),
             current_time: Arc::new(TimeOnce::new(None)),
             max_allowed_packet: DEF_MAX_ALLOWED_PACKET,
-            enable_redact_log: DEF_TIDB_REDACT_LOG.to_owned(),
-            default_week_format_mode: DEF_DEFAULT_WEEK_FORMAT.to_owned(),
+            enable_redact_log: Cow::Borrowed(DEF_TIDB_REDACT_LOG),
+            default_week_format_mode: Cow::Borrowed(DEF_DEFAULT_WEEK_FORMAT),
             div_precision_increment: DEF_DIV_PRECISION_INCREMENT,
             param_list: Vec::new(),
             user_vars: Arc::new(UserVars::new()),

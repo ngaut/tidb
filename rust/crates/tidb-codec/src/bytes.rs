@@ -30,21 +30,46 @@ pub fn encode_bytes(buffer: &mut Vec<u8>, input: &[u8]) {
 
 fn encode_bytes_inner<const REVERSE: bool>(buffer: &mut Vec<u8>, input: &[u8]) {
     let (source, tail) = input.as_chunks::<GROUP_SIZE>();
-    let mut terminal: [u8; GROUP_SIZE + 1] = [0; GROUP_SIZE + 1];
-    terminal[..tail.len()].copy_from_slice(tail);
+    let full_marker = if REVERSE { 0 } else { MARKER };
+    let mut terminal = [0; GROUP_SIZE + 1];
+    if let Some(last) = input.last_chunk::<GROUP_SIZE>() {
+        // Shift the last eight input bytes so the tail begins at byte zero.
+        // On an exact group boundary all eight terminal bytes are padding.
+        let shift = (GROUP_SIZE - tail.len()) as u32 * 8;
+        let word = u64::from_le_bytes(*last).checked_shr(shift).unwrap_or(0);
+        terminal[..GROUP_SIZE].copy_from_slice(&word.to_le_bytes());
+    } else {
+        let dest = &mut terminal[..tail.len()];
+        match tail.len() {
+            4..=7 => copy_ends::<4>(tail, dest),
+            2..=3 => copy_ends::<2>(tail, dest),
+            1 => dest[0] = tail[0],
+            _ => {}
+        }
+    }
     terminal[GROUP_SIZE] = MARKER - (GROUP_SIZE - tail.len()) as u8;
     if REVERSE {
         invert_bytes(&mut terminal);
     }
-    if source.is_empty() {
-        buffer.extend_from_slice(&terminal);
-        return;
+    // Short keys can append their payload, markers and padding in one copy.
+    let group = |bytes: &[u8; GROUP_SIZE]| {
+        let mut result = [full_marker; GROUP_SIZE + 1];
+        result[..GROUP_SIZE].copy_from_slice(&ordered_word(*bytes, REVERSE));
+        result
+    };
+    match source {
+        [] => return append_short(buffer, &terminal),
+        [a] => return append_short(buffer, [group(a), terminal].as_flattened()),
+        [a, b] => return append_short(buffer, [group(a), group(b), terminal].as_flattened()),
+        [a, b, c] => {
+            return append_short(
+                buffer,
+                [group(a), group(b), group(c), terminal].as_flattened(),
+            )
+        }
+        _ => {}
     }
-
     let start = buffer.len();
-    // Initialize all full-group markers together. Only the final marker
-    // counts padding, including when the input ends on a group boundary.
-    let full_marker = if REVERSE { 0 } else { MARKER };
     buffer.resize(start + encoded_bytes_len(input.len()), full_marker);
     let (last, groups) = buffer[start..]
         .as_chunks_mut::<{ GROUP_SIZE + 1 }>()
@@ -52,12 +77,7 @@ fn encode_bytes_inner<const REVERSE: bool>(buffer: &mut Vec<u8>, input: &[u8]) {
         .split_last_mut()
         .unwrap();
     for (out, bytes) in groups.iter_mut().zip(source) {
-        let bytes = if REVERSE {
-            (!u64::from_ne_bytes(*bytes)).to_ne_bytes()
-        } else {
-            *bytes
-        };
-        out[..GROUP_SIZE].copy_from_slice(&bytes);
+        out[..GROUP_SIZE].copy_from_slice(&ordered_word(*bytes, REVERSE));
     }
     *last = terminal;
 }
@@ -108,7 +128,26 @@ pub fn decode_bytes_desc(input: &[u8]) -> Result<(&[u8], Vec<u8>), CodecError> {
 /// Appends TiDB's length-prefixed byte representation.
 ///
 /// Unlike [`encode_bytes`], the result is compact but not mem-comparable.
+#[inline]
 pub fn encode_compact_bytes(buffer: &mut Vec<u8>, input: &[u8]) {
+    // A nonnegative signed varint has a one-byte prefix through length 63.
+    match input.len() {
+        0 => return append_short(buffer, &[0]),
+        1..=2 => return append_compact_block::<2>(buffer, input),
+        3..=6 => return append_compact_block::<4>(buffer, input),
+        7..=14 => return append_compact_block::<8>(buffer, input),
+        15..=30 => return append_compact_block::<16>(buffer, input),
+        31..=62 => return append_compact_block::<32>(buffer, input),
+        63 => return append_compact_block::<64>(buffer, input),
+        64..=8191 => {
+            let len = input.len();
+            reserve_bytes(buffer, 2 + len);
+            buffer.extend_from_slice(&[((len << 1) as u8) | 0x80, (len >> 6) as u8]);
+            buffer.extend_from_slice(input);
+            return;
+        }
+        _ => {}
+    }
     let length = input.len() as i64;
     if buffer.capacity() - buffer.len() < 10 + input.len() {
         let prefix_size = crate::value_size_of_signed_int(length) - 1;
@@ -116,6 +155,53 @@ pub fn encode_compact_bytes(buffer: &mut Vec<u8>, input: &[u8]) {
     }
     encode_varint(buffer, length);
     buffer.extend_from_slice(input);
+}
+
+#[inline]
+pub(crate) fn append_short(buffer: &mut Vec<u8>, bytes: &[u8]) {
+    if buffer.capacity() == 0 {
+        *buffer = bytes.to_vec();
+    } else {
+        buffer.extend_from_slice(bytes);
+    }
+}
+
+#[inline]
+fn reserve_bytes(buffer: &mut Vec<u8>, additional: usize) {
+    if buffer.capacity() == 0 {
+        *buffer = Vec::with_capacity(additional);
+    } else {
+        buffer.reserve(additional);
+    }
+}
+
+fn append_compact_block<const N: usize>(buffer: &mut Vec<u8>, input: &[u8]) {
+    let size = 1 + input.len();
+    // N is the largest power of two that fits the prefix and payload.
+    if input.len() == N {
+        let mut words = [[0; N]; 2];
+        let frame = &mut words.as_flattened_mut()[..N + 1];
+        frame[0] = (input.len() as u8) << 1;
+        frame[1..].copy_from_slice(input);
+        return append_short(buffer, frame);
+    }
+    let mut first = [0; N];
+    first[0] = (input.len() as u8) << 1;
+    first[1..].copy_from_slice(&input[..N - 1]);
+    if size == N {
+        return append_short(buffer, &first);
+    }
+    let second = buffer.len() + (size - N);
+    reserve_bytes(buffer, size);
+    // The two blocks overlap. Start the second at its original offset.
+    buffer.extend_from_slice(&first);
+    buffer.truncate(second);
+    buffer.extend_from_slice(input.last_chunk::<N>().unwrap());
+}
+
+fn copy_ends<const N: usize>(input: &[u8], dest: &mut [u8]) {
+    *dest.first_chunk_mut().unwrap() = *input.first_chunk::<N>().unwrap();
+    *dest.last_chunk_mut().unwrap() = *input.last_chunk::<N>().unwrap();
 }
 
 /// Decodes one length-prefixed byte representation and returns its remainder.
@@ -170,7 +256,9 @@ fn validate_terminal_padding(
         return Err(CodecError::InvalidEncoding("invalid bytes marker"));
     }
     // Little-endian order puts the trailing padding at the high end of the word.
-    if u64::from_le_bytes(decoded_group(group, reverse)).leading_zeros() < 8 * padding as u32 {
+    if u64::from_le_bytes(ordered_word(*group.first_chunk().unwrap(), reverse)).leading_zeros()
+        < 8 * padding as u32
+    {
         return Err(CodecError::InvalidEncoding("invalid bytes padding"));
     }
     Ok(padding)
@@ -258,8 +346,7 @@ pub(crate) fn with_decoded_bytes<'a>(
 }
 
 #[inline]
-fn decoded_group(group: &[u8; GROUP_SIZE + 1], reverse: bool) -> [u8; GROUP_SIZE] {
-    let bytes = *group.first_chunk().unwrap();
+fn ordered_word(bytes: [u8; GROUP_SIZE], reverse: bool) -> [u8; GROUP_SIZE] {
     if reverse {
         (!u64::from_ne_bytes(bytes)).to_ne_bytes()
     } else {
@@ -269,36 +356,33 @@ fn decoded_group(group: &[u8; GROUP_SIZE + 1], reverse: bool) -> [u8; GROUP_SIZE
 
 fn decode_bytes_inner<const REVERSE: bool>(input: &[u8]) -> Result<(&[u8], Vec<u8>), CodecError> {
     let full_marker = if REVERSE { 0 } else { MARKER };
-    let (first, rest) = input
-        .split_first_chunk::<{ GROUP_SIZE + 1 }>()
-        .ok_or(CodecError::InsufficientBytes)?;
-    if first[GROUP_SIZE] != full_marker {
-        let padding = validate_terminal_padding(first, REVERSE)?;
-        if padding == GROUP_SIZE {
-            return Ok((rest, Vec::new()));
+    let groups = input.as_chunks::<{ GROUP_SIZE + 1 }>().0;
+    let mut words = [[0; GROUP_SIZE]; 4];
+    for (index, (group, word)) in groups.iter().zip(&mut words).enumerate() {
+        *word = ordered_word(*group.first_chunk().unwrap(), REVERSE);
+        if group[GROUP_SIZE] != full_marker {
+            let padding = validate_terminal_padding(group, REVERSE)?;
+            let length = (index + 1) * GROUP_SIZE - padding;
+            let remain = &input[(index + 1) * (GROUP_SIZE + 1)..];
+            // A fixed-width copy avoids a variable-sized memcpy for short keys.
+            let bytes = words.as_flattened();
+            let mut value = match length {
+                0 => Vec::new(),
+                1..=8 => bytes[..8].to_vec(),
+                9..=16 => bytes[..16].to_vec(),
+                17..=24 => bytes[..24].to_vec(),
+                _ => bytes.to_vec(),
+            };
+            value.truncate(length);
+            return Ok((remain, value));
         }
-        // Copy one full word and expose only the unpadded bytes.
-        let mut output = decoded_group(first, REVERSE).to_vec();
-        output.truncate(GROUP_SIZE - padding);
-        return Ok((rest, output));
-    }
-    let (second, rest) = rest
-        .split_first_chunk::<{ GROUP_SIZE + 1 }>()
-        .ok_or(CodecError::InsufficientBytes)?;
-    if second[GROUP_SIZE] != full_marker {
-        let padding = validate_terminal_padding(second, REVERSE)?;
-        let first = decoded_group(first, REVERSE);
-        if padding == GROUP_SIZE {
-            return Ok((rest, first.to_vec()));
-        }
-        let groups = [first, decoded_group(second, REVERSE)];
-        let mut output = groups.as_flattened().to_vec();
-        output.truncate(GROUP_SIZE * 2 - padding);
-        return Ok((rest, output));
     }
 
-    let (remain, full, tail) = decode_bytes_groups(input, REVERSE)?;
-    let mut output = collect_byte_groups(full, tail);
+    // These continuation markers have already been checked above.
+    let prefix = words.len() * (GROUP_SIZE + 1);
+    let suffix = input.get(prefix..).ok_or(CodecError::InsufficientBytes)?;
+    let (remain, more, tail) = decode_bytes_groups(suffix, REVERSE)?;
+    let mut output = collect_byte_groups(&groups[..words.len() + more.len()], tail);
     if REVERSE {
         invert_bytes(&mut output);
     }

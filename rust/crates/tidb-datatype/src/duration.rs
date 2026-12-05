@@ -18,7 +18,7 @@ use std::{cmp::Ordering, error::Error, fmt};
 
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, TimeZone};
 
-use crate::mysql_time::{push_time_clock, push_time_number};
+use crate::mysql_time::{format_buffer, next_format_code, push_time_clock, push_time_number};
 use crate::time_parse::adjust_year_with_event;
 use crate::{
     check_fsp, core_time_from_datetime, parse_frac, Converted, Decimal, FspError, Time, TimeError,
@@ -144,23 +144,16 @@ impl MySqlDuration {
 
     /// Formats this duration with MySQL's `TIME_FORMAT` conversion rules.
     pub fn duration_format(self, layout: &str) -> String {
-        let mut output = String::with_capacity(layout.len());
+        let mut output = format_buffer(layout);
         self.append_duration_format(layout, &mut output);
         output
     }
 
     /// Appends TiDB's formatted duration to a reusable output buffer.
     pub fn append_duration_format(self, mut layout: &str, output: &mut String) {
-        while let Some(percent) = layout.find('%') {
-            output.push_str(&layout[..percent]);
-            layout = &layout[percent + 1..];
-            let Some(conversion) = layout.chars().next() else {
-                break;
-            };
-            self.push_duration_format(conversion, output);
-            layout = &layout[conversion.len_utf8()..];
+        while let Some(code) = next_format_code(&mut layout, output) {
+            self.push_duration_format(code, output);
         }
-        output.push_str(layout);
     }
 
     fn push_duration_format(self, conversion: char, output: &mut String) {
@@ -200,24 +193,14 @@ impl MySqlDuration {
 
     /// Returns TiDB's numeric TIME representation.
     pub fn to_number(self) -> Decimal {
-        let literal = if self.fsp == 0 {
-            format!("{:02}{:02}{:02}", self.hour(), self.minute(), self.second())
-        } else {
-            let fraction = format!("{:06}", self.microsecond());
-            format!(
-                "{:02}{:02}{:02}.{}",
-                self.hour(),
-                self.minute(),
-                self.second(),
-                &fraction[..usize::try_from(self.fsp).expect("nonnegative duration FSP")]
-            )
-        };
-        let value = Decimal::from_literal(&literal);
-        if self.nanoseconds < 0 {
-            value.negate()
-        } else {
-            value
-        }
+        let clock = self.hour() * 10_000 + self.minute() * 100 + self.second();
+        Decimal::from_temporal(
+            clock as u64,
+            6,
+            self.microsecond() as u32,
+            u32::try_from(self.fsp).expect("nonnegative duration FSP"),
+            self.nanoseconds < 0,
+        )
     }
 
     /// Rounds fractional seconds with Go's nearest-value `Time.Round` rule.
@@ -603,7 +586,7 @@ pub const fn truncate_overflow_mysql_time(value: i64) -> DurationRangeResult {
 /// [`ParsedDuration::event`] without importing SQL warning policy.
 pub fn parse_duration(input: &[u8], target_fsp: i64) -> Result<ParsedDuration, DurationParseError> {
     let fsp = check_fsp(target_fsp).map_err(DurationParseError::InvalidFsp)?;
-    let input = trim_ascii_space(input);
+    let input = input[crate::time_parse::unpadded_range(input)].trim_ascii();
     if input.is_empty() {
         return Err(DurationParseError::InvalidFormat);
     }
@@ -639,12 +622,22 @@ pub fn parse_duration(input: &[u8], target_fsp: i64) -> Result<ParsedDuration, D
         (first, 0, 0)
     };
 
-    if consume_duration_colon(input, &mut index) {
-        minutes = parse_duration_number(input, &mut index)?;
-        if consume_duration_colon(input, &mut index) {
-            seconds = parse_duration_number(input, &mut index)?;
+    let mut compact = !day_form;
+    for field in [&mut minutes, &mut seconds] {
+        if !consume_duration_colon(input, &mut index) {
+            break;
         }
-    } else if !day_form {
+        // Go matchDuration retries the original first token if either
+        // delimited field is missing. The leftover still determines truncation.
+        let Ok(number) = parse_duration_number(input, &mut index) else {
+            index = before_space;
+            compact = true;
+            break;
+        };
+        *field = number;
+        compact = false;
+    }
+    if compact {
         // Source `matchHHMMSSCompact` derives HH/MM/SS from the complete
         // numeric token, preserving short forms such as `1`, `12`, and `112`.
         hours = first / 10_000;
@@ -911,18 +904,6 @@ fn skip_ascii_space(input: &[u8], index: &mut usize) {
     while input.get(*index).is_some_and(u8::is_ascii_whitespace) {
         *index += 1;
     }
-}
-
-fn trim_ascii_space(input: &[u8]) -> &[u8] {
-    let mut start = 0;
-    let mut end = input.len();
-    while input.get(start).is_some_and(u8::is_ascii_whitespace) {
-        start += 1;
-    }
-    while end > start && input.get(end - 1).is_some_and(u8::is_ascii_whitespace) {
-        end -= 1;
-    }
-    &input[start..end]
 }
 
 /// Rounds duration nanoseconds using Go `Duration.RoundFrac`'s nearest-value

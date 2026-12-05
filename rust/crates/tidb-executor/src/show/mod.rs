@@ -236,14 +236,14 @@ pub fn fetch_show_charset(ctx: &dyn SessionContext) -> Vec<Vec<Datum>> {
         .into_iter()
         .map(|info| {
             let default_collation = if info.name == "utf8mb4" {
-                utf8mb4_default.clone()
+                &utf8mb4_default
             } else {
-                info.default_collation
+                &info.default_collation
             };
             vec![
-                Datum::Bytes(info.name.into_bytes()),
-                Datum::Bytes(info.description.into_bytes()),
-                Datum::Bytes(default_collation.into_bytes()),
+                Datum::Bytes(info.name.as_bytes().to_vec()),
+                Datum::Bytes(info.description.as_bytes().to_vec()),
+                Datum::Bytes(default_collation.as_bytes().to_vec()),
                 Datum::Int(info.maxlen as i64),
             ]
         })
