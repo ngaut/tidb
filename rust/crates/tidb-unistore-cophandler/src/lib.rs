@@ -883,10 +883,9 @@ impl TopNSpec {
             let expr = convert_expr_with_context(pb_expr, context)?;
             // Go orders each key under `by.Expr.FieldType.Collate`
             // (`topn.go:60`).
-            let restored = tidb_datatype::restore_collation_id_if_needed(collation_of(pb_expr));
-            let collation =
-                tidb_charset::Collation::from_name(&tidb_datatype::proto_to_collation(restored))
-                    .unwrap_or(tidb_charset::Collation::Binary);
+            let name = tidb_datatype::proto_to_collation_name(collation_of(pb_expr));
+            let collation = tidb_charset::Collation::from_name(&name)
+                .unwrap_or(tidb_charset::Collation::Binary);
             keys.push((expr, item.desc(), collation));
         }
         Ok(Self {

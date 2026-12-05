@@ -741,3 +741,14 @@ fn duration_batch_calendar_fallback_rounds_after_extracting_the_clock() {
         );
     }
 }
+
+/// Go matchDuration retries matchHHMMSSCompact when a delimited field is missing.
+#[test]
+fn duration_retries_compact_after_missing_field() {
+    for input in ["12:gg", "12:34:", "12 3:x"] {
+        let parsed = parse_duration(input.as_bytes(), 0).unwrap();
+        assert_eq!(parsed.nanoseconds(), 12_000_000_000);
+        assert_eq!(parsed.event(), Some(DurationParseEvent::Truncated));
+    }
+    assert!(parse_duration(b"12:abcdefghi", 0).is_err());
+}

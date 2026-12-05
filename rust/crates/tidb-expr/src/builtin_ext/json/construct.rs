@@ -49,6 +49,50 @@ pub(super) fn json_quote(v: &Datum) -> Result<Datum, EvalError> {
     ))
 }
 
+/// Go returns a plain string unchanged. Keep its storage instead of
+/// copying a wide column or building temporary argument and type arrays.
+#[inline]
+pub(crate) fn json_unquote_row(
+    args: &[crate::expression::Expression],
+    ctx: &dyn crate::Columns,
+    row: tidb_chunk::row::Row<'_>,
+) -> Result<Datum, EvalError> {
+    let [arg] = args else {
+        return Err(EvalError::Unsupported("missing JSON_UNQUOTE argument"));
+    };
+    let collation = tidb_charset::Collation::DEFAULT;
+    if let crate::expression::Expression::Constant(c) = arg {
+        if let Some(Datum::String(text)) = c.literal_value() {
+            if matches!(text.bytes(), [b'"', .., b'"']) {
+                return json_unquote(&c.value);
+            }
+            let mut text = text.clone();
+            text.set_collation(collation);
+            return Ok(Datum::String(text));
+        }
+    }
+    if let Some((index, _)) = crate::scalar_function::string_column(arg) {
+        let mut quoted = false;
+        if let Some(value) = row.try_select_var_string(index, collation, |bytes| {
+            quoted = matches!(bytes, [b'"', .., b'"']);
+            0..bytes.len()
+        }) {
+            return if quoted {
+                json_unquote(&value)
+            } else {
+                Ok(value)
+            };
+        }
+    }
+    match arg.eval(ctx, row)? {
+        Datum::String(mut text) if !matches!(text.bytes(), [b'"', .., b'"']) => {
+            text.set_collation(collation);
+            Ok(Datum::String(text))
+        }
+        value => json_unquote(&value),
+    }
+}
+
 /// `JSON_UNQUOTE(str)`, port of `builtinJSONUnquoteSig.evalString`: a
 /// double-quoted argument that is not one valid JSON value (`json.Valid`) is
 /// 3140; otherwise `types.UnquoteString` removes the quotes and escapes.
@@ -75,7 +119,10 @@ pub(super) fn json_unquote(v: &Datum) -> Result<Datum, EvalError> {
     }
     let inner = json_unquote_quoted_content(bytes)?;
     if memchr::memchr(b'\\', inner).is_none() {
-        return Ok(Datum::new_string_datum(inner));
+        return Ok(Datum::String(tidb_datatype::StringDatum::from_slice(
+            inner,
+            tidb_charset::Collation::DEFAULT,
+        )));
     }
     let mut decoded = Vec::with_capacity(inner.len());
     tidb_datatype::unquote_json_string_bytes_to(inner, &mut decoded)

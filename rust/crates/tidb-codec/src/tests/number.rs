@@ -14,6 +14,7 @@
 
 use crate::*;
 use std::cmp::Ordering;
+use tidb_datatype::Datum;
 
 #[test]
 fn go_varint_distinguishes_truncation_from_overflow() {
@@ -41,6 +42,64 @@ fn go_varint_distinguishes_truncation_from_overflow() {
         cut_one(&datums),
         Err(CodecError::InvalidEncoding("varint larger than 64 bits")),
     );
+}
+
+#[test]
+fn integer_datum_flags_and_varint_width_boundaries() {
+    let mut values = vec![Datum::Int(i64::MIN), Datum::UInt(u64::MAX)];
+    for shift in (7..64).step_by(7) {
+        let boundary = 1_u64 << shift;
+        for unsigned in [boundary - 1, boundary] {
+            values.push(Datum::UInt(unsigned));
+            // Invert zig-zag so the signed payload crosses the same boundary.
+            let signed = (unsigned >> 1) as i64 ^ -((unsigned & 1) as i64);
+            values.push(Datum::Int(signed));
+        }
+    }
+    let mut expected = Vec::new();
+    for value in &values {
+        match *value {
+            Datum::Int(n) => {
+                expected.push(VARINT_FLAG);
+                encode_varint(&mut expected, n);
+            }
+            Datum::UInt(n) => {
+                expected.push(UVARINT_FLAG);
+                encode_uvarint(&mut expected, n);
+            }
+            _ => unreachable!(),
+        }
+    }
+    let encoded = encode_value(&values).unwrap();
+    assert_eq!(encoded, expected);
+    assert_eq!(decode(&encoded, values.len()).unwrap(), values);
+}
+
+#[test]
+fn comparable_keys_append_across_buffer_capacities() {
+    let cases: &[(i64, &[u8])] = &[
+        (i64::MIN, &[0, 128, 0, 0, 0, 0, 0, 0, 0]),
+        (-65536, &[5, 255, 0, 0]),
+        (-65535, &[6, 0, 1]),
+        (-1, &[7, 255]),
+        (0, &[8]),
+        (239, &[247]),
+        (240, &[248, 240]),
+        (65535, &[249, 255, 255]),
+        (65536, &[250, 1, 0, 0]),
+    ];
+    for &(value, wire) in cases {
+        let mut fresh = Vec::new();
+        encode_comparable_varint(&mut fresh, value);
+        assert_eq!(fresh, wire);
+        for spare in 0..=9 {
+            let mut prefixed = Vec::with_capacity(1 + spare);
+            prefixed.push(0xab);
+            encode_comparable_varint(&mut prefixed, value);
+            assert_eq!(prefixed[0], 0xab);
+            assert_eq!(&prefixed[1..], wire);
+        }
+    }
 }
 
 #[test]

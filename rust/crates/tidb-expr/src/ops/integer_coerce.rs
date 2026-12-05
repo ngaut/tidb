@@ -88,7 +88,9 @@ pub(super) fn unary_minus_integer(
         });
     }
     Ok(Datum::Decimal(if unsigned {
-        Decimal::from_uint(bits).negate()
+        let mut value = Decimal::from_uint(bits);
+        value.negate_in_place();
+        value
     } else {
         Decimal::from_uint(1_u64 << 63)
     }))

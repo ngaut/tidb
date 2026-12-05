@@ -63,17 +63,43 @@ pub(super) struct PrefixedClass {
     folds_non_ascii: bool,
 }
 
+// Short and long matches must agree even when Go and regex-syntax
+// ship different Unicode versions.
+const SHARED_SCRIPTS: &[&str] = &["Cyrillic", "Greek", "Hebrew", "Hiragana", "Katakana"];
+
+#[test]
+fn predicate_script_ranges_agree_with_regex() {
+    use regex_syntax::hir::{Class, HirKind};
+    for name in SHARED_SCRIPTS {
+        let go = class(name, false).unwrap();
+        let hir = regex_syntax::parse(&format!(r"\p{{{name}}}")).unwrap();
+        let HirKind::Class(Class::Unicode(ranges)) = hir.kind() else {
+            panic!("expected a Unicode class for {name}");
+        };
+        let engine = ranges
+            .iter()
+            .flat_map(|r| (r.start() as u32)..=(r.end() as u32));
+        let direct = RANGES[go.start..go.start + go.count]
+            .iter()
+            .flat_map(|r| word(&r[..4])..=word(&r[4..]));
+        assert!(engine.eq(direct), "{name}");
+    }
+}
+
 impl PrefixedClass {
     pub(super) fn compile(body: &str, folded: bool) -> Option<Self> {
         let (prefix, atom) = body.split_at(body.find(['[', '\\'])?);
         if !prefix.is_ascii() || prefix.chars().any(regex_syntax::is_meta_character) {
             return None;
         }
-        if atom.starts_with('\\') {
-            // A single Unicode property needs just one rune lookup. Repeated
-            // properties use the regex engine for throughput on long strings.
-            if !matches!(split_property(atom)?.1, "" | "?" | "??") {
-                return None;
+        if atom.starts_with(r"\p") || atom.starts_with(r"\P") {
+            // Counted property repetitions can exceed the engine's program
+            // size limit and must still go through its normal validation.
+            let (name, suffix, _) = split_property(atom)?;
+            match suffix {
+                "" | "?" | "??" => {}
+                "+" | "+?" | "*" | "*?" if !folded && SHARED_SCRIPTS.contains(&name) => {}
+                _ => return None,
             }
             let run = compile_property(atom, folded)?.ok()?;
             return Some(Self {
@@ -83,21 +109,60 @@ impl PrefixedClass {
                 folds_non_ascii: false,
             });
         }
-        let (class, suffix, folds_non_ascii) = if let Some(suffix) = atom.strip_prefix("[0-9]") {
-            (&DIGITS, suffix, false)
-        } else if let Some(suffix) = atom.strip_prefix("[a-z]") {
-            (if folded { &LETTERS } else { &LOWERCASE }, suffix, folded)
-        } else {
-            let suffix = atom.strip_prefix("[A-Z]")?;
-            (if folded { &LETTERS } else { &UPPERCASE }, suffix, folded)
+        let (class, suffix, negated, folds_non_ascii) = match atom.as_bytes() {
+            [b'\\', ch, ..] => {
+                let class = match ch.to_ascii_lowercase() {
+                    b'd' => &DIGITS,
+                    b's' => &SPACE,
+                    b'w' => &WORD,
+                    _ => return None,
+                };
+                (
+                    class,
+                    &atom[2..],
+                    ch.is_ascii_uppercase(),
+                    folded && ch.eq_ignore_ascii_case(&b'w'),
+                )
+            }
+            _ => {
+                let (range, suffix) = atom.strip_prefix('[')?.split_once(']')?;
+                let class = match range {
+                    "0-9" => &DIGITS,
+                    "a-z" if !folded => &LOWERCASE,
+                    "A-Z" if !folded => &UPPERCASE,
+                    "a-z" | "A-Z" | "A-Za-z" | "a-zA-Z" => &LETTERS,
+                    "A-Za-z0-9_" | "a-zA-Z0-9_" => &WORD,
+                    _ => return None,
+                };
+                (class, suffix, false, folded && range != "0-9")
+            }
         };
         let (minimum, maximum) = repeat(suffix)?;
         Some(Self {
             prefix: prefix.into(),
-            run: ClassRun { minimum, maximum, class, negated: false },
+            run: ClassRun {
+                minimum,
+                maximum,
+                class,
+                negated,
+            },
             folded,
             folds_non_ascii,
         })
+    }
+
+    pub(super) fn has_prefix(&self, text: &str) -> bool {
+        debug_assert!(!self.folded);
+        text.starts_with(self.prefix.as_ref())
+    }
+
+    pub(super) fn repeated_property(&self) -> bool {
+        self.run.class.count != 0 && self.run.maximum > 1
+    }
+
+    pub(super) fn minimum_len(&self) -> usize {
+        // The prefix is ASCII and each required rune occupies at least one byte.
+        self.prefix.len() + self.run.minimum
     }
 
     pub(super) fn is_match(&self, text: &str) -> bool {
@@ -109,7 +174,17 @@ impl PrefixedClass {
         let Some(remainder) = remainder else {
             return false;
         };
-        if self.folds_non_ascii && !remainder.is_ascii() {
+        if self.folds_non_ascii && self.run.negated {
+            // The only non-ASCII equivalents of ASCII word characters
+            // under Go simple folding are long s and the Kelvin sign.
+            let bytes = remainder.as_bytes();
+            if memchr::memchr2(0xc5, 0xe2, bytes).is_some()
+                && (memchr::memmem::find(bytes, "ſ".as_bytes()).is_some()
+                    || memchr::memmem::find(bytes, "K".as_bytes()).is_some())
+            {
+                return false;
+            }
+        } else if self.folds_non_ascii && !remainder.is_ascii() {
             return matches_extent(
                 remainder.chars().map(|ch| matches!(ch, 'K' | 'ſ') || self.run.contains(ch)),
                 Anchor::Both,
@@ -117,7 +192,17 @@ impl PrefixedClass {
                 self.run.maximum,
             );
         }
-        self.run.matches_all(remainder)
+        let run = self.run;
+        if std::ptr::eq(run.class, &DIGITS) {
+            return run.matches_bytes(remainder, |b| b.is_ascii_digit());
+        }
+        if std::ptr::eq(run.class, &WORD) {
+            return run.matches_bytes(remainder, |b| b.is_ascii_alphanumeric() || b == b'_');
+        }
+        if std::ptr::eq(run.class, &SPACE) {
+            return run.matches_bytes(remainder, |b| b.is_ascii_whitespace());
+        }
+        run.matches_all(remainder)
     }
 }
 
@@ -325,6 +410,11 @@ static DIGITS: Class = ascii_class(0x3ff << b'0', 0);
 static LETTERS: Class = ascii_class(0, ASCII_LETTERS[1]);
 static LOWERCASE: Class = ascii_class(0, ASCII_ALPHABET << (b'a' - 64));
 static UPPERCASE: Class = ascii_class(0, ASCII_ALPHABET << (b'A' - 64));
+// Go's Perl space class excludes vertical tab.
+static SPACE: Class = ascii_class(
+    (1 << b'\t') | (1 << b'\n') | (1 << 12) | (1 << b'\r') | (1 << b' '),
+    0,
+);
 static WORD: Class = ascii_class(0x3ff << b'0', ASCII_LETTERS[1] | (1 << (b'_' - 64)));
 
 const fn ascii_class(low: u64, high: u64) -> Class {
@@ -421,6 +511,29 @@ fn match_runs(text: &str, first: &ClassRun, second: &ClassRun, separator: Option
 impl ClassRun {
     fn contains(&self, ch: char) -> bool {
         self.class.contains(ch) != self.negated
+    }
+
+    // Positive ASCII classes reject every byte of a multi-byte rune.
+    // Their complements accept every such rune, but bounded repeats must
+    // still count characters if the UTF-8 width could affect the result.
+    #[inline]
+    fn matches_bytes(&self, text: &str, member: impl Fn(u8) -> bool) -> bool {
+        let len = text.len();
+        if len < self.minimum || len.div_ceil(4) > self.maximum {
+            return false;
+        }
+        if self.negated && (len.div_ceil(4) < self.minimum || len > self.maximum) {
+            if !(self.minimum..=self.maximum).contains(&text.chars().count()) {
+                return false;
+            }
+        } else if len > self.maximum {
+            return false;
+        }
+        let (blocks, tail) = text.as_bytes().as_chunks::<16>();
+        blocks
+            .iter()
+            .all(|block| block.map(&member) == [!self.negated; 16])
+            && tail.iter().all(|&b| member(b) != self.negated)
     }
 
     fn matches_all(&self, text: &str) -> bool {

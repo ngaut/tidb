@@ -18,6 +18,8 @@
 //! through the caller's warning sink. The legacy value/event interface shares
 //! the value engine, but cannot represent multiple diagnostics for one value.
 
+use std::borrow::Cow;
+
 use crate::RuntimeCollator;
 use chrono::Utc;
 
@@ -814,12 +816,14 @@ impl Datum {
             };
         }
         let text = match self {
-            Self::String(value) => value.as_utf8()?.to_owned(),
-            Self::Bytes(value) => std::str::from_utf8(value)?.to_owned(),
-            Self::Json(value) => value.unquote()?,
-            Self::Int(_) | Self::Decimal(_) => self.sql_string().map_err(conversion_error)?,
+            Self::String(value) => Cow::Borrowed(value.as_utf8()?),
+            Self::Bytes(value) => Cow::Borrowed(std::str::from_utf8(value)?),
+            Self::Json(value) => value.unquoted_text()?,
+            Self::Int(_) | Self::Decimal(_) => {
+                Cow::Owned(self.sql_string().map_err(conversion_error)?)
+            }
             Self::UInt(_) if kind != TimeType::Timestamp => {
-                self.sql_string().map_err(conversion_error)?
+                Cow::Owned(self.sql_string().map_err(conversion_error)?)
             }
             _ => return Err(DatumValueError::Unsupported(self.kind(), "time")),
         };
@@ -925,9 +929,9 @@ impl Datum {
             _ => {}
         }
         let text = match self {
-            Self::String(value) => value.as_utf8()?.to_owned(),
-            Self::Bytes(value) => std::str::from_utf8(value)?.to_owned(),
-            Self::Json(value) => value.unquote()?,
+            Self::String(value) => Cow::Borrowed(value.as_utf8()?),
+            Self::Bytes(value) => Cow::Borrowed(std::str::from_utf8(value)?),
+            Self::Json(value) => value.unquoted_text()?,
             Self::Int(_) | Self::UInt(_) | Self::Real(_) | Self::Float32(_) | Self::Decimal(_) => {
                 let text = self.sql_string().map_err(conversion_error)?;
                 // Datum.ConvertTo has a numeric admission step before
@@ -963,7 +967,7 @@ impl Datum {
                         event: Some(ScalarConversionEvent::Truncated),
                     });
                 }
-                text
+                Cow::Owned(text)
             }
             _ => return Err(DatumValueError::Unsupported(self.kind(), "duration")),
         };

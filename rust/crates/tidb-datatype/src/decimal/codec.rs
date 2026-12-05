@@ -14,7 +14,7 @@
 
 use smallvec::SmallVec;
 
-use super::{pad_scale, Decimal, DecimalDigits, INLINE_DECIMAL_DIGITS};
+use super::{Decimal, DecimalDigits, INLINE_DECIMAL_DIGITS};
 use crate::mydecimal::{parse_decimal_group, MyDecimal};
 
 // ===========================================================================
@@ -23,35 +23,30 @@ use crate::mydecimal::{parse_decimal_group, MyDecimal};
 // payload, and it is memcmp-comparable, so the emitted bytes must be
 // byte-identical to TiDB (verified against Go `ToBin` output vectors).
 //
-// The algorithm operates on the base-1e9 word-buffer view of the value, exactly
-// as Go does; the Rust `Decimal` keeps a normalized digit string, so
-// `MyDecimalWords::from_decimal` reconstructs Go's `wordBuf`/`digitsInt`/
-// `digitsFrac` view (mirroring Go `FromString`'s population), and `to_bin`
-// below is then a line-for-line port of Go `WriteBin`.
-//
-// Public parsing applies Go's fixed nine-word bound before values reach this
-// representation. The word view below therefore reconstructs the exact source
-// payload rather than accepting an arbitrary-precision compatibility branch.
+// Decimal writes its ASCII coefficient into base-1e9 integer and fraction
+// groups. Overwide arithmetic results go through the packed encoder to apply
+// Go's nine-word storage limit.
 
 pub(super) const DIGITS_PER_WORD: usize = 9;
 const MAX_U64_COEFFICIENT_DIGITS: usize = 19;
 const CODEC_WORD_SIZE: usize = 4;
 pub(super) const CODEC_WORD_BUF_LEN: usize = 9;
 /// Largest value one 1e9 word holds (Go `wordMax` = `wordBase - 1`).
-const CODEC_WORD_MAX: i32 = 999_999_999;
+pub(super) const CODEC_WORD_MAX: i32 = 999_999_999;
 /// `mysql.MaxDecimalScale`.
 pub(super) const CODEC_MAX_DECIMAL_SCALE: i32 = 30;
 /// Bytes needed to store `k` decimal digits packed into one partial word.
 const DIG2BYTES: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
-static DIGIT_TRIPLETS: [[u8; 3]; 1000] = {
-    let mut triplets = [[0; 3]; 1000];
+static DIGIT_TRIPLETS: [u32; 1000] = {
+    let mut triplets = [0; 1000];
     let mut index = 0;
     while index < triplets.len() {
-        triplets[index] = [
+        triplets[index] = u32::from_le_bytes([
             b'0' + (index / 100) as u8,
             b'0' + (index / 10 % 10) as u8,
             b'0' + (index % 10) as u8,
-        ];
+            0,
+        ]);
         index += 1;
     }
     triplets
@@ -199,18 +194,21 @@ fn count_leading_zeroes(mut i: usize, word: i32) -> usize {
 
 /// Writes all nine digits of a packed word, including leading zeros.
 #[inline]
-fn write_word_digits(word: u32, output: &mut [u8; DIGITS_PER_WORD]) {
+pub(crate) fn write_word_digits(word: u32, output: &mut [u8; DIGITS_PER_WORD]) {
     let head = word / 1_000_000;
     let middle = word / 1000 % 1000;
     let tail = word % 1000;
-    output[..3].copy_from_slice(&DIGIT_TRIPLETS[head as usize]);
-    output[3..6].copy_from_slice(&DIGIT_TRIPLETS[middle as usize]);
-    output[6..].copy_from_slice(&DIGIT_TRIPLETS[tail as usize]);
+    let head = u64::from(DIGIT_TRIPLETS[head as usize]);
+    let middle = u64::from(DIGIT_TRIPLETS[middle as usize]);
+    let tail = u64::from(DIGIT_TRIPLETS[tail as usize]);
+    let first = head | (middle << 24) | (tail << 48);
+    output[..8].copy_from_slice(&first.to_le_bytes());
+    output[8] = (tail >> 16) as u8;
 }
 
 /// All coefficients with at most nineteen digits fit in one u64. Combine the
 /// validated words first, then format a single integer with the required scale.
-#[inline]
+#[inline(always)]
 fn decode_small_coefficient(
     bin: &[u8],
     leading_digits: usize,
@@ -249,21 +247,17 @@ fn decode_small_coefficient(
         coefficient = coefficient * u64::from(power) + u64::from(word);
     }
 
-    let mut formatted = itoa::Buffer::new();
-    let text = formatted.format(coefficient).as_bytes();
-    let digits = if text.len() < scale {
-        let mut padded = [b'0'; MAX_U64_COEFFICIENT_DIGITS];
-        padded[scale - text.len()..scale].copy_from_slice(text);
-        SmallVec::from_slice(&padded[..scale])
-    } else {
-        SmallVec::from_slice(text)
-    };
+    let digits = DecimalDigits::compact(coefficient, scale as u8);
+    let integer_digits = (digits.len() - scale) as u8;
     Some(Decimal {
         negative: mask != 0 && (coefficient != 0 || scale != 0),
-        digits: DecimalDigits::from_ascii(digits),
+        integer_digits,
+        digits,
         scale: scale as u32,
         storage_scale: scale as u32,
-        declared_shape: None,
+        declared_shape: (0, 0),
+        has_declared_shape: false,
+        word_tail: 0,
     })
 }
 
@@ -280,20 +274,31 @@ fn decode_coefficient(
     let trailing_width = DIG2BYTES[trailing_digits];
     let full_words_end = bin.len() - trailing_width;
     let precision = integer_digits + fraction_digits;
-    let mut digits = [b'0'; CODEC_WORD_BUF_LEN * DIGITS_PER_WORD];
-    let mut formatted = itoa::Buffer::new();
-
+    let mut buffer = [b'0'; CODEC_WORD_BUF_LEN * DIGITS_PER_WORD];
+    // Write the partial fraction first. Its leading zeros overlap
+    // the preceding group, which is filled below. Whole groups then
+    // need no variable-length formatting or scratch copies.
+    if trailing_digits != 0 {
+        let word = read_bin_word(bin, full_words_end, trailing_width, mask) as u32;
+        if word >= CODEC_POWERS10[trailing_digits] as u32 {
+            return None;
+        }
+        write_word_digits(word, buffer.last_chunk_mut().unwrap());
+    }
+    let start = buffer.len() - precision;
     if leading_digits != 0 {
         let word = read_bin_word(bin, 0, leading_width, mask) as u32;
         if word >= CODEC_POWERS10[leading_digits] as u32 {
             return None;
         }
-        if word != 0 {
-            let text = formatted.format(word).as_bytes();
-            digits[leading_digits - text.len()..leading_digits].copy_from_slice(text);
-        }
+        // decode_bin reserves a full word for each partial group.
+        write_word_digits(
+            word,
+            buffer[..start + leading_digits].last_chunk_mut().unwrap(),
+        );
     }
 
+    let digits = &mut buffer[start..];
     let (words, _) = bin[leading_width..full_words_end].as_chunks::<CODEC_WORD_SIZE>();
     let (groups, _) =
         digits[leading_digits..precision - trailing_digits].as_chunks_mut::<DIGITS_PER_WORD>();
@@ -313,32 +318,28 @@ fn decode_coefficient(
         }
     }
 
-    if trailing_digits != 0 {
-        let word = read_bin_word(bin, full_words_end, trailing_width, mask) as u32;
-        if word >= CODEC_POWERS10[trailing_digits] as u32 {
-            return None;
-        }
-        if word != 0 {
-            let text = formatted.format(word).as_bytes();
-            digits[precision - text.len()..precision].copy_from_slice(text);
-        }
-    }
-
     let first = digits[..integer_digits]
         .iter()
         .position(|&digit| digit != b'0')
         .unwrap_or(integer_digits);
-    let coefficient = &digits[first..precision];
+    let len = precision - first;
+    let digits = if len <= INLINE_DECIMAL_DIGITS {
+        DecimalDigits::Inline {
+            data: *buffer.last_chunk().unwrap(),
+            len: len.max(1) as u8,
+        }
+    } else {
+        DecimalDigits::Wide(digits[first..].into())
+    };
     Some(Decimal {
-        negative: mask != 0 && !coefficient.is_empty(),
-        digits: DecimalDigits::from_ascii(SmallVec::from_slice(if coefficient.is_empty() {
-            b"0"
-        } else {
-            coefficient
-        })),
+        negative: mask != 0 && len != 0,
+        integer_digits: (integer_digits - first) as u8,
+        digits,
         scale: fraction_digits as u32,
         storage_scale: fraction_digits as u32,
-        declared_shape: None,
+        declared_shape: (0, 0),
+        has_declared_shape: false,
+        word_tail: 0,
     })
 }
 
@@ -433,8 +434,10 @@ impl MyDecimalWords {
         let digits_frac = self.digits_frac;
         let int_len = digits_int.max(0) as usize;
         let fraction_len = digits_frac.max(0) as usize;
-        let mut coefficient =
-            SmallVec::<[u8; INLINE_DECIMAL_DIGITS]>::from_elem(b'0', int_len + fraction_len);
+        let mut coefficient = SmallVec::<[u8; CODEC_WORD_BUF_LEN * DIGITS_PER_WORD]>::from_elem(
+            b'0',
+            int_len + fraction_len,
+        );
         let (integer, fraction) = coefficient.split_at_mut(int_len);
         let mut buffer = itoa::Buffer::new();
 
@@ -486,7 +489,7 @@ impl MyDecimalWords {
         if coefficient.is_empty() {
             coefficient.push(b'0');
         }
-        let digits = DecimalDigits::from_ascii(coefficient);
+        let digits = DecimalDigits::from_slice(&coefficient);
         let scale = digits_frac.max(0) as u32;
         if digits_frac > 0 {
             Decimal::new_with_storage_preserving_zero_sign(self.negative, digits, scale, scale)
@@ -549,8 +552,9 @@ impl Decimal {
         precision: i32,
         frac: i32,
     ) -> Result<(Vec<u8>, Option<DecimalCodecWarning>), DecimalCodecError> {
-        let mut bin = vec![0u8; checked_bin_size(precision, frac)?];
-        let warning = MyDecimalWords::from_decimal(self).write_bin(precision, frac, &mut bin)?;
+        let size = checked_bin_size(precision, frac)?;
+        let mut bin = Vec::with_capacity(size);
+        let warning = self.append_bin(precision, frac, size, &mut bin)?;
         Ok((bin, warning))
     }
 
@@ -562,11 +566,119 @@ impl Decimal {
         frac: i32,
         buffer: &mut Vec<u8>,
     ) -> Result<Option<DecimalCodecWarning>, DecimalCodecError> {
-        let size = checked_bin_size(precision, frac)?;
-        let start = buffer.len();
-        buffer.resize(start + size, 0);
-        MyDecimalWords::from_decimal(self).write_bin(precision, frac, &mut buffer[start..])
+        self.append_bin(precision, frac, checked_bin_size(precision, frac)?, buffer)
     }
+
+    pub(super) fn append_bin(
+        &self,
+        precision: i32,
+        frac: i32,
+        size: usize,
+        buffer: &mut Vec<u8>,
+    ) -> Result<Option<DecimalCodecWarning>, DecimalCodecError> {
+        let scale = self.storage_scale as usize;
+        let digits = self.digits.as_bytes();
+        let (integer, fraction) = digits.split_at(digits.len() - scale);
+        // Up to eight words of digits fit even if the decimal point splits a word.
+        // Overwide arithmetic intermediates use Go's nine-word clamp.
+        if (digits.len() > (CODEC_WORD_BUF_LEN - 1) * DIGITS_PER_WORD
+            && digits_to_words(integer.len()) + digits_to_words(scale) > CODEC_WORD_BUF_LEN)
+            || precision < frac
+            || size == 0
+        {
+            let start = buffer.len();
+            buffer.resize(start + size, 0);
+            return MyDecimalWords::from_decimal(self).write_bin(precision, frac, &mut buffer[start..]);
+        }
+        let int_places = (precision - frac) as usize;
+        let frac_places = frac as usize;
+        let integer = if integer == b"0" { &[][..] } else { integer };
+        let negative = self.negative && (!integer.is_empty() || scale != 0);
+        let overflow = integer.len() > int_places;
+        let integer = &integer[integer.len().saturating_sub(int_places)..];
+        let fraction = &fraction[..scale.min(frac_places)];
+        if size <= 8 && integer.len() <= DIGITS_PER_WORD && frac_places <= DIGITS_PER_WORD {
+            let integer_word = parse_decimal_group(integer) as u32;
+            let mut fraction_word = parse_decimal_group(fraction);
+            if fraction.len() < frac_places {
+                fraction_word *= CODEC_POWERS10[frac_places - fraction.len()];
+            }
+            append_bin_pair(buffer, size, frac_places, integer_word, fraction_word as u32, negative);
+        } else {
+            let mask = -i32::from(negative);
+            let start = buffer.len();
+            buffer.resize(start + size, mask as u8);
+            let bin = &mut buffer[start..];
+            let int_bytes =
+                int_places / DIGITS_PER_WORD * CODEC_WORD_SIZE + DIG2BYTES[int_places % DIGITS_PER_WORD];
+            let (int_out, frac_out) = bin.split_at_mut(int_bytes);
+            let mut int_end = int_out.len();
+            let mut groups = integer.rchunks_exact(DIGITS_PER_WORD);
+            for group in &mut groups {
+                int_end -= CODEC_WORD_SIZE;
+                int_out[int_end..int_end + CODEC_WORD_SIZE]
+                    .copy_from_slice(&(parse_decimal_group(group) ^ mask).to_be_bytes());
+            }
+            let leading = groups.remainder();
+            if !leading.is_empty() {
+                let width = DIG2BYTES[leading.len()];
+                int_end -= width;
+                write_word(
+                    &mut int_out[int_end..],
+                    parse_decimal_group(leading) ^ mask,
+                    width,
+                );
+            }
+
+            let mut frac_end = 0;
+            let mut groups = fraction.chunks_exact(DIGITS_PER_WORD);
+            for group in &mut groups {
+                frac_out[frac_end..frac_end + CODEC_WORD_SIZE]
+                    .copy_from_slice(&(parse_decimal_group(group) ^ mask).to_be_bytes());
+                frac_end += CODEC_WORD_SIZE;
+            }
+            let trailing = groups.remainder();
+            if !trailing.is_empty() {
+                let places = (frac_places - (fraction.len() - trailing.len())).min(DIGITS_PER_WORD);
+                let word = parse_decimal_group(trailing) * CODEC_POWERS10[places - trailing.len()];
+                let width = DIG2BYTES[places];
+                write_word(&mut frac_out[frac_end..], word ^ mask, width);
+            }
+            bin[0] ^= 0x80;
+        }
+        Ok(bin_warning(overflow, scale, frac_places))
+    }
+}
+
+/// Go gives fractional truncation precedence over integer overflow. Extending
+/// seven or eight digits to a full nine-digit word also reports truncation
+/// because the source and destination occupy the same four bytes.
+#[inline]
+pub(crate) fn bin_warning(overflow: bool, source: usize, target: usize) -> Option<DecimalCodecWarning> {
+    if source > target || (target % DIGITS_PER_WORD == 0 && source < target && target - source <= 2) {
+        Some(DecimalCodecWarning::Truncated)
+    } else if overflow {
+        Some(DecimalCodecWarning::Overflow)
+    } else {
+        None
+    }
+}
+
+/// Append two significant words in key order, including leading integer padding.
+#[inline]
+pub(crate) fn append_bin_pair(
+    buffer: &mut Vec<u8>,
+    size: usize,
+    frac_places: usize,
+    integer: u32,
+    fraction: u32,
+    negative: bool,
+) {
+    let bits = (u64::from(integer) << (DIG2BYTES[frac_places] * 8)) | u64::from(fraction);
+    let sign_bit = 0x80_u64 << ((size - 1) * 8);
+    let bits = if negative { !bits } else { bits };
+    let bytes = (bits ^ sign_bit).to_be_bytes();
+    buffer.extend_from_slice(&bytes[8 - size..]);
 }
 
 /// Go `ToBin`'s legality check plus `DecimalBinSize`: the byte length of the
@@ -584,6 +696,7 @@ impl MyDecimalWords {
     /// Go `MyDecimal.WriteBin`: encodes the words at `{precision, frac}` into
     /// `bin`, which the caller has sized with [`checked_bin_size`]. Returns
     /// the soft truncation/overflow Go reports beside the bytes.
+    #[inline]
     pub(crate) fn write_bin(
         &self,
         precision: i32,
@@ -604,11 +717,9 @@ impl MyDecimalWords {
         let trailing_digits_from0 =
             (d.digits_frac - words_frac_from0 as i32 * DIGITS_PER_WORD as i32) as usize;
 
-        let mut int_size = words_int * CODEC_WORD_SIZE + DIG2BYTES[leading_digits];
+        let int_size = words_int * CODEC_WORD_SIZE + DIG2BYTES[leading_digits];
         let mut frac_size = words_frac * CODEC_WORD_SIZE + DIG2BYTES[trailing_digits];
         let frac_size_from = words_frac_from0 * CODEC_WORD_SIZE + DIG2BYTES[trailing_digits_from0];
-        let origin_int_size = int_size;
-        let origin_frac_size = frac_size;
 
         debug_assert_eq!(bin.len(), int_size + frac_size);
         let mut bin_idx = 0usize;
@@ -623,8 +734,7 @@ impl MyDecimalWords {
         let mut words_int_from: i64 = (digits_int_from / DIGITS_PER_WORD as i32) as i64;
         let mut leading_digits_from =
             (digits_int_from - words_int_from as i32 * DIGITS_PER_WORD as i32) as usize;
-        let i_size_from =
-            words_int_from as usize * CODEC_WORD_SIZE + DIG2BYTES[leading_digits_from];
+        let i_size_from = words_int_from as usize * CODEC_WORD_SIZE + DIG2BYTES[leading_digits_from];
 
         let mut words_frac_from = words_frac_from0;
         let mut trailing_digits_from = trailing_digits_from0;
@@ -641,11 +751,8 @@ impl MyDecimalWords {
             leading_digits_from = leading_digits;
             warning = Some(DecimalCodecWarning::Overflow);
         } else if int_size > i_size_from {
-            while int_size > i_size_from {
-                int_size -= 1;
-                bin[bin_idx] = mask as u8;
-                bin_idx += 1;
-            }
+            bin_idx = int_size - i_size_from;
+            bin[..bin_idx].fill(mask as u8);
         }
 
         if frac_size < frac_size_from
@@ -673,21 +780,24 @@ impl MyDecimalWords {
         // xIntFrom part: the leading partial integer word.
         if leading_digits_from > 0 {
             let i = DIG2BYTES[leading_digits_from];
-            let x =
-                (d.word_buf[word_idx_from as usize] % CODEC_POWERS10[leading_digits_from]) ^ mask;
+            let x = (d.word_buf[word_idx_from as usize] % CODEC_POWERS10[leading_digits_from]) ^ mask;
             word_idx_from += 1;
             write_word(&mut bin[bin_idx..], x, i);
             bin_idx += i;
         }
 
         // wordsInt + wordsFrac full words.
-        let stop = word_idx_from + words_int_from + words_frac_from as i64;
-        while word_idx_from < stop {
-            let x = d.word_buf[word_idx_from as usize] ^ mask;
-            word_idx_from += 1;
-            write_word(&mut bin[bin_idx..], x, CODEC_WORD_SIZE);
-            bin_idx += CODEC_WORD_SIZE;
+        let count = words_int_from as usize + words_frac_from;
+        let start = word_idx_from as usize;
+        let end = bin_idx + count * CODEC_WORD_SIZE;
+        for (bytes, &word) in bin[bin_idx..end]
+            .chunks_exact_mut(CODEC_WORD_SIZE)
+            .zip(&d.word_buf[start..start + count])
+        {
+            bytes.copy_from_slice(&(word ^ mask).to_be_bytes());
         }
+        word_idx_from += count as i64;
+        bin_idx = end;
 
         // xFracFrom part: the trailing partial fraction word.
         if trailing_digits_from > 0 {
@@ -700,19 +810,14 @@ impl MyDecimalWords {
             while tdf < lim && DIG2BYTES[tdf] == i {
                 tdf += 1;
             }
-            let x =
-                (d.word_buf[word_idx_from as usize] / CODEC_POWERS10[DIGITS_PER_WORD - tdf]) ^ mask;
+            let x = (d.word_buf[word_idx_from as usize] / CODEC_POWERS10[DIGITS_PER_WORD - tdf]) ^ mask;
             write_word(&mut bin[bin_idx..], x, i);
             bin_idx += i;
         }
 
         if frac_size > frac_size_from {
-            let bin_idx_end = origin_int_size + origin_frac_size;
-            while frac_size > frac_size_from && bin_idx < bin_idx_end {
-                frac_size -= 1;
-                bin[bin_idx] = mask as u8;
-                bin_idx += 1;
-            }
+            let padding = (frac_size - frac_size_from).min(bin.len() - bin_idx);
+            bin[bin_idx..bin_idx + padding].fill(mask as u8);
         }
         bin[0] ^= 0x80;
         Ok(warning)
@@ -752,7 +857,7 @@ impl Decimal {
 
     // The cursor is the only additional information needed to return Go's
     // failure state, which always has the zero value.
-    #[inline]
+    #[inline(always)]
     fn decode_bin(
         bin: &[u8],
         precision: i32,
@@ -929,7 +1034,7 @@ impl Decimal {
         );
         object.insert(
             "DigitsFrac".to_owned(),
-            serde_json::Value::from(words.digits_frac),
+            serde_json::Value::from(words.digits_frac - i32::from(self.word_tail)),
         );
         object.insert("ResultFrac".to_owned(), serde_json::Value::from(self.scale));
         object.insert(
@@ -967,6 +1072,12 @@ impl Decimal {
         if digits_int < 0 || digits_frac < 0 || result_frac < 0 {
             return Err("MyDecimal JSON contains negative metadata".to_owned());
         }
+        if digits_to_words(digits_int as usize) + digits_to_words(digits_frac as usize)
+            > CODEC_WORD_BUF_LEN
+            || result_frac > i8::MAX as i32
+        {
+            return Err("MyDecimal JSON metadata exceeds storage capacity".to_owned());
+        }
         let negative = object
             .get("Negative")
             .and_then(serde_json::Value::as_bool)
@@ -985,21 +1096,17 @@ impl Decimal {
                 .and_then(|value| i32::try_from(value).ok())
                 .ok_or_else(|| "MyDecimal JSON contains an invalid word".to_owned())?;
         }
-        let raw = MyDecimalWords {
+        let tail = super::product_tail(digits_int as usize, digits_frac as usize, &word_buf);
+        let mut raw = MyDecimalWords {
             negative,
             digits_int,
-            digits_frac,
+            digits_frac: digits_frac + i32::from(tail),
             word_buf,
         }
         .to_decimal();
-        let result_frac = result_frac as u32;
-        let storage_scale = raw.storage_scale.max(result_frac);
-        let digits = pad_scale(&raw.digits, raw.storage_scale, storage_scale);
-        Ok(Decimal::new_with_storage_preserving_zero_sign(
-            negative,
-            digits,
-            result_frac,
-            storage_scale,
-        ))
+        raw.negative = negative;
+        raw.scale = result_frac as u32;
+        raw.word_tail = tail;
+        Ok(raw)
     }
 }

@@ -273,12 +273,12 @@ impl<'sql> Parser<'sql> {
     /// not support is `ErrUnknownCharacterSet` at parse time, so no earlier
     /// assignment of the statement runs -- and replaced by its canonical name.
     fn parse_set_charset_name(&mut self) -> PResult<Expr> {
-        let name = if self.peek().kind == TokenKind::Str {
+        let mut name = if self.peek().kind == TokenKind::Str {
             self.bumped_string()
         } else {
             self.bump().text.into_owned()
         };
-        let info = tidb_charset::get_charset_info(&name).map_err(|_| {
+        let (canonical, _) = tidb_charset::charset::charset_names(&name).map_err(|_| {
             self.err_coded(
                 &crate::parser_errors::ERR_UNKNOWN_CHARACTER_SET,
                 &format!("Unknown character set: '{name}'"),
@@ -286,7 +286,10 @@ impl<'sql> Parser<'sql> {
         })?;
         // Go `ast.NewValueExpr(cs.Name, "", "")`: no charset, so the restore
         // carries no introducer.
-        Ok(Expr::RawString(info.name))
+        if canonical != name {
+            canonical.as_ref().clone_into(&mut name);
+        }
+        Ok(Expr::RawString(name))
     }
 
     /// Go `parseVariableAssignment`.

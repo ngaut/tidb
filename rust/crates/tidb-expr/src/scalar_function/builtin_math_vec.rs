@@ -128,6 +128,14 @@ pub(super) fn eval(
                     Ok(Some(abs.to_ne_bytes()))
                 });
             }
+            (AbsDecimal, Some(EvalType::Decimal)) => {
+                vec_eval::eval_into(arg, EvalType::Decimal, ctx, input, result)?;
+                return result.try_map_fixed_rows(|mut cell| {
+                    tidb_datatype::MyDecimal::abs_packed(&mut cell)
+                        .map_err(crate::constant::decimal_error)?;
+                    Ok(Some(cell))
+                });
+            }
             (AbsReal | CeilReal | FloorReal | RoundReal | Sqrt, Some(EvalType::Real)) => {
                 vec_eval::eval_into(arg, EvalType::Real, ctx, input, result)?;
                 match sig {
