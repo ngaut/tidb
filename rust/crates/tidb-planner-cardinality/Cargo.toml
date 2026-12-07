@@ -30,5 +30,6 @@ tidb-vardef = { path = "../tidb-vardef" }
 tidb-variable = { path = "../tidb-variable" }
 
 [dev-dependencies]
+tidb-testdata = { path = "../tidb-testdata" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-jemalloc = { path = "../tidb-jemalloc" }

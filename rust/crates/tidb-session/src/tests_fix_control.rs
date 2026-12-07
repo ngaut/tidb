@@ -26,12 +26,6 @@ use crate::{
     Session,
 };
 
-#[derive(Deserialize)]
-struct InputSuite {
-    name: String,
-    cases: Vec<String>,
-}
-
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 struct ExpectedFix {
@@ -53,30 +47,20 @@ struct OutputCase {
     variable: Vec<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct OutputSuite {
-    name: String,
-    cases: Vec<OutputCase>,
-}
-
 #[test]
 fn go_fix_control_fixture_runs_through_the_session_writer() {
-    let input: Vec<InputSuite> = serde_json::from_str(include_str!(
-        "../../../../pkg/planner/util/fixcontrol/testdata/fix_control_suite_in.json"
-    ))
-    .expect("the pinned Go input fixture is valid JSON");
-    let output: Vec<OutputSuite> = serde_json::from_str(include_str!(
-        "../../../../pkg/planner/util/fixcontrol/testdata/fix_control_suite_out.json"
-    ))
-    .expect("the pinned Go output fixture is valid JSON");
-    assert_eq!(input.len(), 1);
-    assert_eq!(output.len(), 1);
-    assert_eq!(input[0].name, output[0].name);
-    assert_eq!(input[0].cases.len(), output[0].cases.len());
+    let suite = tidb_testdata::TestData::from_strs(
+        include_str!("../../../../pkg/planner/util/fixcontrol/testdata/fix_control_suite_in.json"),
+        include_str!("../../../../pkg/planner/util/fixcontrol/testdata/fix_control_suite_out.json"),
+        None,
+    )
+    .expect("the pinned Go fixcontrol fixture is valid JSON");
+    let (input_cases, output_cases): (Vec<String>, Vec<OutputCase>) =
+        suite.load_cases_by_name("TestFixControl", "off");
+    assert_eq!(input_cases.len(), output_cases.len());
 
     let mut session = Session::new();
-    for (sql, expected) in input[0].cases.iter().zip(&output[0].cases) {
+    for (sql, expected) in input_cases.iter().zip(&output_cases) {
         session
             .run("SET @@tidb_opt_fix_control = ''")
             .expect("the package test resets the control before every case");

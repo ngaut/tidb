@@ -482,10 +482,18 @@ impl<'a> Memo<'a> {
         if self.group(group).has_logical_property() {
             return;
         }
+        let skip_derive_stats = tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/planner/cascades/memo/MockPlanSkipMemoDeriveStats",
+        )
+        .is_some_and(|val| val.bool());
         let plan = self.ge(ge).get_wrapped_logical_plan();
         let prop = LogicalProperty {
             schema: plan.schema().cloned(),
-            stats: plan.base().base.stats_info().cloned(),
+            stats: if skip_derive_stats {
+                None
+            } else {
+                plan.base().base.stats_info().cloned()
+            },
         };
         self.group_mut(group).set_logical_property(prop);
     }

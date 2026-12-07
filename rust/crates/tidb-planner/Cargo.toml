@@ -81,6 +81,7 @@ tidb-fixcontrol = { path = "../tidb-fixcontrol" }
 tidb-planner-core-metrics = { path = "../tidb-planner-core-metrics" }
 tidb-tracing = { path = "../tidb-tracing" }
 tidb-failpoint = { path = "../tidb-failpoint" }
+tidb-topsql = { path = "../tidb-topsql" }
 chrono.workspace = true
 regex.workspace = true
 tidb-hack = { path = "../tidb-hack" }
@@ -111,6 +112,8 @@ tidb-util = { path = "../tidb-util" }
 tidb-vardef = { path = "../tidb-vardef" }
 
 [dev-dependencies]
+tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+tidb-testdata = { path = "../tidb-testdata" }
 tidb-jemalloc = { path = "../tidb-jemalloc" }
 tidb-infoschema-perfschema = { path = "../tidb-infoschema-perfschema" }
 tidb-planner-init = { path = "../tidb-planner-init" }
