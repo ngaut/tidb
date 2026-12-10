@@ -86,9 +86,10 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
-            // Go `main`: the kernel-type checks, then in standby mode the
-            // wait for activation, which rewrites the configuration.
-            if let Err(message) = tidb_server::standby_node::check_kernel_config() {
+            // Go `main`: `config.InitializeConfig` has stored the global
+            // config, which the kernel-type checks read; then in standby
+            // mode the wait for activation, which rewrites the configuration.
+            if let Err(message) = tidb_server::install_globals_and_check_kernel_config(&config) {
                 eprintln!("{message}");
                 return ExitCode::SUCCESS;
             }

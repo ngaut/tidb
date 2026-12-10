@@ -143,8 +143,8 @@ pub use native_password::{
 };
 pub use node_config::{NodeConfig, NodeConfigError, NodeOptions};
 pub use node_flags::{
-    initialize_versions_for_display, install_process_globals, node_config_help_text,
-    parse_main_flags, parse_node_config,
+    initialize_versions_for_display, install_globals_and_check_kernel_config,
+    install_process_globals, node_config_help_text, parse_main_flags, parse_node_config,
 };
 pub use pipeline_session::MaterializedResultSetSource;
 use std::sync::atomic::{AtomicU64, Ordering};

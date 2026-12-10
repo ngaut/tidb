@@ -117,6 +117,20 @@ pub fn install_process_globals(config: &NodeConfig) {
     tidb_cpu::install_cpu_count(max_procs, config.affinity_cpus.len());
 }
 
+/// Go `main` right after `config.InitializeConfig`, which has already
+/// stored the loaded config as the global one: the kernel-type checks
+/// (`keyspace-name` / standby mode) read that global config, so it is
+/// published first.
+///
+/// # Errors
+///
+/// The message Go prints before exiting when the kernel type and the
+/// keyspace or standby settings disagree.
+pub fn install_globals_and_check_kernel_config(config: &NodeConfig) -> Result<(), &'static str> {
+    install_process_globals(config);
+    crate::standby_node::check_kernel_config()
+}
+
 /// Go `fset.Usage()` for `-help`: `flag.FlagSet.PrintDefaults` over
 /// `initFlagSet`'s flags, sorted by name, as Go's flag package formats them.
 #[must_use]
@@ -739,5 +753,91 @@ stats-lease = "-1s"
         ])
         .expect_err("unknown store refuses");
         assert!(format!("{err}").contains("tikv and unistore are executable"));
+    }
+
+    /// A node config over the tikv store and `extra`, with `config_file`
+    /// (if any) written as the `--config` TOML.
+    fn keyspace_node_config(
+        name: &str,
+        config_file: Option<&str>,
+        extra: &[&str],
+    ) -> tidb_domain_core::node_config::NodeConfig {
+        let path =
+            std::env::temp_dir().join(format!("tidb-keyspace-{name}-{}.toml", std::process::id()));
+        let mut args = vec![
+            "tidb-server".to_owned(),
+            "--store".to_owned(),
+            "tikv".to_owned(),
+            "--path".to_owned(),
+            "127.0.0.1:2379".to_owned(),
+        ];
+        if let Some(text) = config_file {
+            fs::write(&path, text).unwrap();
+            args.extend(["--config".to_owned(), path.to_string_lossy().into_owned()]);
+        }
+        args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+        let result = parse_node_config(args);
+        if config_file.is_some() {
+            fs::remove_file(&path).unwrap();
+        }
+        result.unwrap()
+    }
+
+    /// Go `main`'s kernel-type check over the global config, as `main` runs
+    /// it after `config.InitializeConfig`: a nextgen node with a keyspace
+    /// passes, a classic one refuses the keyspace.
+    fn assert_kernel_check_with_keyspace(config: &tidb_domain_core::node_config::NodeConfig) {
+        let result = super::install_globals_and_check_kernel_config(config);
+        if tidb_config_kerneltype::is_next_gen() {
+            assert_eq!(result, Ok(()));
+        } else {
+            assert_eq!(
+                result,
+                Err("invalid config: keyspace name, standby mode or keyspace-activate mode is not supported for classic TiDB")
+            );
+        }
+    }
+
+    /// Go `main`: `--keyspace-name` lands on the global config before the
+    /// "keyspace name or standby mode is required for nextgen TiDB" check.
+    #[test]
+    fn keyspace_name_flag_reaches_the_kernel_check() {
+        if crate::isolate_process_globals() {
+            return;
+        }
+        let config = keyspace_node_config("flag", None, &["--keyspace-name", "ks_flag"]);
+        assert_eq!(config.global_config.keyspace_name, "ks_flag");
+        assert_kernel_check_with_keyspace(&config);
+        assert_eq!(tidb_keyspace::get_keyspace_name_by_settings(), "ks_flag");
+    }
+
+    /// Go `Config.KeyspaceName` (`toml:"keyspace-name"`): the top-level
+    /// config-file key is honoured without the flag.
+    #[test]
+    fn keyspace_name_from_the_config_file_reaches_the_kernel_check() {
+        if crate::isolate_process_globals() {
+            return;
+        }
+        let config = keyspace_node_config("file", Some("keyspace-name = \"ks_file\"\n"), &[]);
+        assert_eq!(config.global_config.keyspace_name, "ks_file");
+        assert_kernel_check_with_keyspace(&config);
+        assert_eq!(tidb_keyspace::get_keyspace_name_by_settings(), "ks_file");
+    }
+
+    /// Go `overrideConfig`: an explicitly set `--keyspace-name` wins over the
+    /// config file's `keyspace-name`.
+    #[test]
+    fn keyspace_name_flag_wins_over_the_config_file() {
+        if crate::isolate_process_globals() {
+            return;
+        }
+        let config = keyspace_node_config(
+            "both",
+            Some("keyspace-name = \"ks_file\"\n"),
+            &["--keyspace-name=ks_flag"],
+        );
+        assert_eq!(config.global_config.keyspace_name, "ks_flag");
+        assert_kernel_check_with_keyspace(&config);
+        assert_eq!(tidb_keyspace::get_keyspace_name_by_settings(), "ks_flag");
     }
 }
