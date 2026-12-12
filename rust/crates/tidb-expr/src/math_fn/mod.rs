@@ -245,7 +245,7 @@ pub(crate) fn abs(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError>
                 expression: format!("abs({value})"),
             })?,
         Datum::UInt(value) => Datum::UInt(*value),
-        Datum::Decimal(value) => Datum::Decimal(value.abs()),
+        Datum::Decimal(value) => Datum::Decimal(value.checked_abs().map_err(crate::constant::decimal_error)?),
         Datum::Real(value) => Datum::Real(value.abs()),
         other => Datum::Real(numeric_arg(other, ctx)?.expect("NULL handled above").abs()),
     })

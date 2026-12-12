@@ -16,7 +16,9 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 
-use crate::{Collator, GoString, GoStringSource};
+use smallvec::SmallVec;
+
+use crate::{Collation, CollationCollator, Collator, GoString, GoStringSource};
 
 /// MySQL ENUM's canonical name and one-based numeric index.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -137,7 +139,7 @@ where
     N: GoStringSource + ?Sized,
     C: Into<Collator> + Copy,
 {
-    if let Ok(value) = parse_enum_name(elements, name, collation) {
+    if let Some(value) = find_enum_name(elements, name.as_go_bytes(), collation.into()) {
         return Ok(value);
     }
     if let Some(number) = parse_go_uint64_base_zero(name.as_go_bytes()) {
@@ -157,20 +159,59 @@ where
     N: GoStringSource + ?Sized,
     C: Into<Collator>,
 {
-    let collator = collation.into();
-    elements
-        .iter()
-        .enumerate()
-        .find(|(_, element)| {
-            collator
-                .compare(element.as_go_bytes(), name.as_go_bytes())
-                .is_eq()
-        })
-        .map(|(index, element)| MysqlEnum {
-            name: element.to_go_string(),
-            value: index as u64 + 1,
-        })
+    find_enum_name(elements, name.as_go_bytes(), collation.into())
         .ok_or_else(|| enum_item_error(elements, name))
+}
+
+#[inline]
+fn equal_name(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    // Overlapping prefix and suffix chunks cover the entire short name.
+    // For longer names, reject differing ends before comparing the rest.
+    fn ends<const N: usize>(left: &[u8], right: &[u8]) -> bool {
+        left.first_chunk::<N>() == right.first_chunk::<N>()
+            && left.last_chunk::<N>() == right.last_chunk::<N>()
+    }
+    match left.len() {
+        0..=1 => left.first() == right.first(),
+        2..=3 => ends::<2>(left, right),
+        4..=7 => ends::<4>(left, right),
+        8..=16 => ends::<8>(left, right),
+        17..=32 => ends::<16>(left, right),
+        _ => ends::<8>(left, right) && left == right,
+    }
+}
+
+#[inline]
+fn find_enum_name<E: GoStringSource>(
+    elements: &[E],
+    name: &[u8],
+    collator: Collator,
+) -> Option<MysqlEnum> {
+    let mut items = elements.iter().enumerate();
+    let (index, element) = match collator {
+        Collator::DerivedBinary | Collator::New(Collation::Binary | Collation::Utf8Mb40900Bin) => {
+            items.find(|(_, e)| equal_name(e.as_go_bytes(), name))
+        }
+        Collator::New(
+            Collation::AsciiBin | Collation::Latin1Bin | Collation::Utf8Bin | Collation::Utf8Mb4Bin,
+        ) => {
+            let name = crate::collation::trim_trailing_spaces(name);
+            items.find(|(_, e)| {
+                equal_name(
+                    crate::collation::trim_trailing_spaces(e.as_go_bytes()),
+                    name,
+                )
+            })
+        }
+        Collator::New(co) => items.find(|(_, e)| co.compare(e.as_go_bytes(), name).is_eq()),
+    }?;
+    Some(MysqlEnum {
+        name: element.to_go_string(),
+        value: index as u64 + 1,
+    })
 }
 
 /// Parses an ENUM's one-based numeric index.
@@ -315,28 +356,66 @@ where
     N: GoStringSource + ?Sized,
     C: Into<Collator>,
 {
-    if name.as_go_bytes().is_empty() {
+    let bytes = name.as_go_bytes();
+    if bytes.is_empty() {
         return Ok(MysqlSet::default());
     }
 
     let collator = collation.into();
-    let mut marked: HashSet<Vec<u8>> = name
-        .as_go_bytes()
-        .split(|byte| *byte == b',')
-        .map(|part| collator.key(part))
-        .collect();
-    let mut items: Vec<&E> = Vec::with_capacity(marked.len());
-    let mut value = 0_u64;
-    for (index, element) in elements.iter().enumerate() {
-        if marked.remove(&collator.key(element.as_go_bytes())) {
-            value |= u32::try_from(index)
-                .ok()
-                .and_then(|shift| 1_u64.checked_shl(shift))
-                .unwrap_or(0);
-            items.push(element);
+    if memchr::memchr(b',', bytes).is_none() {
+        // SET uses key equality, which can differ from Compare for invalid text.
+        let key = collator.immutable_key(bytes);
+        for (index, element) in elements.iter().enumerate() {
+            if collator.immutable_key(element.as_go_bytes()) == key {
+                return Ok(MysqlSet {
+                    name: element.to_go_string(),
+                    value: if index < 64 { 1 << index } else { 0 },
+                });
+            }
+        }
+        return Err(set_item_error(elements, name));
+    }
+    let parts = bytes.split(|byte| *byte == b',');
+    let mut keys = parts.map(|part| collator.immutable_key(part));
+    // A short list can be deduplicated in place. Bound the linear search
+    // and promote longer lists to a hash set.
+    let mut small = SmallVec::<[_; 4]>::new();
+    for key in keys.by_ref().take(4) {
+        if !small.contains(&key) {
+            small.push(key);
         }
     }
-    if !marked.is_empty() {
+    let mut marked = None;
+    if let Some(next) = keys.next() {
+        let mut all = HashSet::with_capacity(elements.len().min(64));
+        all.extend(small.drain(..));
+        all.insert(next);
+        all.extend(keys);
+        marked = Some(all);
+    }
+    let count = marked.as_ref().map_or(small.len(), HashSet::len);
+    let mut items = SmallVec::<[&E; 4]>::with_capacity(count);
+    let mut value = 0_u64;
+    for (index, element) in elements.iter().enumerate() {
+        let key = collator.immutable_key(element.as_go_bytes());
+        if let Some(marked) = &mut marked {
+            if !marked.remove(key.as_ref()) {
+                continue;
+            }
+        } else if let Some(slot) = small.iter().position(|wanted| *wanted == key) {
+            small.swap_remove(slot);
+        } else {
+            continue;
+        }
+        if index < 64 {
+            value |= 1 << index;
+        }
+        items.push(element);
+        if items.len() == count {
+            break;
+        }
+    }
+    if items.len() != count {
         return Err(set_item_error(elements, name));
     }
     Ok(MysqlSet {
@@ -346,6 +425,7 @@ where
 }
 
 /// Parses a SET bit mask and returns names in declaration order.
+#[inline]
 pub fn parse_set_value<E>(elements: &[E], number: u64) -> Result<MysqlSet, SetParseError>
 where
     E: GoStringSource,
@@ -353,28 +433,37 @@ where
     if number == 0 {
         return Ok(MysqlSet::default());
     }
-    let value = number;
-    let mut remaining = number;
-    let mut items: Vec<&E> = Vec::new();
-    for (index, element) in elements.iter().enumerate() {
-        // Go indexes its fixed `[64]uint64` tables before testing the bit;
-        // every nonzero call with a 65th element therefore panics at index 64.
-        let bit = 1_u64
-            .checked_shl(u32::try_from(index).expect("SET index exceeds u32"))
-            .expect("ParseSetValue index out of range");
-        if remaining & bit != 0 {
-            items.push(element);
-            remaining &= !bit;
-        }
-    }
+    // Go indexes a fixed table even for unset bits of a nonzero mask.
+    assert!(elements.len() <= 64, "ParseSetValue index out of range");
+    let remaining = number & u64::MAX.checked_shl(elements.len() as u32).unwrap_or(0);
     if remaining != 0 {
         let mut message = format!("invalid number {remaining} for Set ").into_bytes();
         message.extend_from_slice(&format_elements(elements));
         return Err(SetParseError::InvalidNumber(GoString::from(message)));
     }
+    if number.is_power_of_two() {
+        return Ok(MysqlSet {
+            name: elements[number.trailing_zeros() as usize].to_go_string(),
+            value: number,
+        });
+    }
+    if number.count_ones() == 2 {
+        let first = &elements[number.trailing_zeros() as usize];
+        let second = &elements[63 - number.leading_zeros() as usize];
+        return Ok(MysqlSet {
+            name: join_strings(&[first, second], b','),
+            value: number,
+        });
+    }
+    let mut bits = number;
+    let mut items = SmallVec::<[&E; 8]>::with_capacity(bits.count_ones() as usize);
+    while bits != 0 {
+        items.push(&elements[bits.trailing_zeros() as usize]);
+        bits &= bits - 1;
+    }
     Ok(MysqlSet {
         name: join_strings(&items, b','),
-        value,
+        value: number,
     })
 }
 
@@ -403,6 +492,7 @@ fn format_elements<E: GoStringSource>(elements: &[E]) -> Vec<u8> {
     output
 }
 
+#[inline]
 fn join_strings<E: GoStringSource>(items: &[&E], separator: u8) -> GoString {
     match items {
         [] => return GoString::default(),
@@ -414,6 +504,20 @@ fn join_strings<E: GoStringSource>(items: &[&E], separator: u8) -> GoString {
         .map(|item| item.as_go_bytes().len())
         .sum::<usize>()
         .saturating_add(items.len().saturating_sub(1));
+    if capacity <= 32 {
+        let mut bytes = [0; 32];
+        let mut offset = 0;
+        for (index, item) in items.iter().enumerate() {
+            if index != 0 {
+                bytes[offset] = separator;
+                offset += 1;
+            }
+            let text = item.as_go_bytes();
+            bytes[offset..offset + text.len()].copy_from_slice(text);
+            offset += text.len();
+        }
+        return bytes[..capacity].to_go_string();
+    }
     let mut output = Vec::with_capacity(capacity);
     for (index, item) in items.iter().enumerate() {
         if index != 0 {

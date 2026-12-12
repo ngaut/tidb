@@ -110,16 +110,28 @@ fn try_append_extended_decimal(
     let trailing = mantissa.trailing_zeros();
     let exponent = exponent + trailing as i32;
     let keep = i64::from(prec) + i64::from(matches!(fmt, b'e' | b'E'));
-    // Rust's native formatter is cheaper when the requested prefix is
-    // small and computing the full coefficient would dominate.
+    // The native formatter avoids expanding a long coefficient to keep
+    // only a short prefix. Negative exponents multiply by powers of five,
+    // so their exact coefficients grow faster than powers of two.
     if fmt != b'f'
-        && ((keep <= 19 && exponent.unsigned_abs() > 64)
+        && ((keep <= 19 && !(-192..=768).contains(&exponent))
             || (exponent < 0 && keep < i64::from(exponent.unsigned_abs()) / 16))
     {
         return false;
     }
     let mut decimal = [0; scale::EXACT_DECIMAL_CAPACITY];
-    let (len, dp) = scale::exact_decimal(mantissa >> trailing, exponent, &mut decimal);
+    let mantissa = mantissa >> trailing;
+    // Exact integral values often fit in one u128 even when the requested
+    // precision exceeds the 18 significant digits of the scaled fast path.
+    let integer = u128::from(mantissa);
+    let (len, dp) = if exponent >= 0 && exponent as u32 <= integer.leading_zeros() {
+        let mut buffer = itoa::Buffer::new();
+        let digits = buffer.format(integer << exponent).as_bytes();
+        decimal[..digits.len()].copy_from_slice(digits);
+        (digits.len(), digits.len() as i32)
+    } else {
+        scale::exact_decimal(mantissa, exponent, &mut decimal)
+    };
     // Go bigFtoa rounds fixed format at the decimal point plus precision.
     let keep = if fmt == b'f' {
         i64::from(dp) + i64::from(prec)
@@ -394,6 +406,62 @@ fn parse_decimal_float(text: &str) -> Result<f64, ParseFloatError> {
 }
 
 fn parse_decimal_value(text: &str) -> Result<f64, ParseFloatError> {
+    if text.len() <= 32 {
+        // Two overlapping fixed-width scans cover short inputs and let the
+        // compiler compare many bytes together without a branch per digit.
+        #[inline]
+        fn separated<const N: usize>(v: &[u8; N]) -> bool {
+            v.iter().fold(false, |found, &b| found | (b == b'_'))
+        }
+        let bytes = text.as_bytes();
+        let separated = if let Some(head) = bytes.first_chunk::<16>() {
+            separated(head) | separated(bytes.last_chunk::<16>().unwrap())
+        } else if let Some(head) = bytes.first_chunk::<8>() {
+            separated(head) | separated(bytes.last_chunk::<8>().unwrap())
+        } else if let Some(head) = bytes.first_chunk::<4>() {
+            separated(head) | separated(bytes.last_chunk::<4>().unwrap())
+        } else {
+            bytes.contains(&b'_')
+        };
+        return if separated {
+            parse_separated_decimal(text)
+        } else {
+            text.parse().map_err(|_| ParseFloatError::Syntax)
+        };
+    }
+    // A long exponent can contain many leading zeros or separators.
+    // Reuse Go's capped exponent and keep a short mantissa on the stack.
+    const MANTISSA_LIMIT: usize = 64;
+    let prefix = &text.as_bytes()[..(text.len() - 16).min(MANTISSA_LIMIT)];
+    let pos = prefix
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .enumerate()
+        .find_map(|(i, part)| {
+            // A block of digits, signs and decimal points has no exponent marker.
+            if !part.iter().fold(false, |found, &b| found | (b >= b'A')) {
+                return None;
+            }
+            part.iter()
+                .position(|b| matches!(b, b'e' | b'E'))
+                .map(|j| i * 16 + j)
+        });
+    if let Some(pos) = pos {
+        let exponent = parse_float_exponent(&text.as_bytes()[pos + 1..])?;
+        let mut buffer = itoa::Buffer::new();
+        let suffix = buffer.format(exponent).as_bytes();
+        // Include the marker, the sign and at most five digits.
+        let mut scratch = [0; MANTISSA_LIMIT + 6];
+        let end = pos + 1 + suffix.len();
+        scratch[..=pos].copy_from_slice(&text.as_bytes()[..=pos]);
+        scratch[pos + 1..end].copy_from_slice(suffix);
+        let shortened =
+            std::str::from_utf8(&scratch[..end]).expect("UTF-8 mantissa and ASCII exponent");
+        return shortened
+            .parse()
+            .or_else(|_| parse_separated_decimal(shortened));
+    }
     text.parse::<f64>()
         .or_else(|_| parse_separated_decimal(text))
 }
@@ -408,18 +476,16 @@ fn parse_long_decimal(text: &str) -> Result<f64, ParseFloatError> {
     };
     let mantissa = &text[..position];
     let exponent_text = &text[position + 1..];
-    let (exponent, separated) = parse_float_exponent(exponent_text.as_bytes())?;
+    let exponent = parse_float_exponent(exponent_text.as_bytes())?;
     // Go caps the exponent at the first four or five significant digits
     // once it reaches 10,000. Only a very long mantissa can counteract it.
-    let value = if text.len() >= 9_000 && exponent_text.len() > 5 {
-        if separated && !valid_digit_separators(text.as_bytes(), false) {
-            return Err(ParseFloatError::Syntax);
-        }
+    // Also reuse the parsed value for long exponents to avoid rescanning them.
+    let value = if (text.len() >= 9_000 && exponent_text.len() > 5) || exponent_text.len() > 32 {
         parse_decimal_value(&format!("{mantissa}e{exponent}"))?
     } else {
         parse_decimal_value(text)?
     };
-    if exponent >= -400 {
+    if exponent >= -400 || position <= GO_DECIMAL_DIGITS {
         return Ok(value);
     }
     let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
@@ -454,62 +520,34 @@ fn parse_long_decimal(text: &str) -> Result<f64, ParseFloatError> {
 
 fn parse_separated_decimal(text: &str) -> Result<f64, ParseFloatError> {
     let bytes = text.as_bytes();
-    let first = bytes
-        .iter()
-        .position(|&byte| byte == b'_')
-        .ok_or(ParseFloatError::Syntax)?;
     let mut scratch = [0; 64];
-    let owned;
-    let normalized = if bytes.len() <= scratch.len() {
-        scratch[..first].copy_from_slice(&bytes[..first]);
-        let mut len = first;
-        for (index, &byte) in bytes.iter().enumerate().skip(first) {
-            if byte == b'_' {
-                if index == 0
-                    || !bytes[index - 1].is_ascii_digit()
-                    || !bytes.get(index + 1).is_some_and(u8::is_ascii_digit)
-                {
-                    return Err(ParseFloatError::Syntax);
-                }
-            } else {
-                scratch[len] = byte;
-                len += 1;
-            }
-        }
-        std::str::from_utf8(&scratch[..len]).expect("removing ASCII separators preserves UTF-8")
+    let mut owned;
+    let (out, first) = if bytes.len() <= scratch.len() {
+        (&mut scratch[..], 0)
     } else {
-        if !valid_digit_separators(bytes, false) {
-            return Err(ParseFloatError::Syntax);
-        }
-        owned = text.replace('_', "");
-        &owned
+        let first = text.find('_').ok_or(ParseFloatError::Syntax)?;
+        owned = vec![0; bytes.len()];
+        (&mut owned[..], first)
     };
-    normalized.parse().map_err(|_| ParseFloatError::Syntax)
-}
-
-fn valid_digit_separators(bytes: &[u8], hexadecimal: bool) -> bool {
-    let is_digit = |byte: &u8| {
-        if hexadecimal {
-            byte.is_ascii_hexdigit()
+    out[..first].copy_from_slice(&bytes[..first]);
+    let mut len = first;
+    for (index, &byte) in bytes.iter().enumerate().skip(first) {
+        if byte == b'_' {
+            if index == 0
+                || !bytes[index - 1].is_ascii_digit()
+                || !bytes.get(index + 1).is_some_and(u8::is_ascii_digit)
+            {
+                return Err(ParseFloatError::Syntax);
+            }
         } else {
-            byte.is_ascii_digit()
-        }
-    };
-    for (index, &byte) in bytes.iter().enumerate() {
-        if byte != b'_' {
-            continue;
-        }
-        // The base prefix also counts as a preceding digit.
-        let after_digit = if index == 0 {
-            hexadecimal
-        } else {
-            is_digit(&bytes[index - 1])
-        };
-        if !after_digit || !bytes.get(index + 1).is_some_and(is_digit) {
-            return false;
+            out[len] = byte;
+            len += 1;
         }
     }
-    true
+    simdutf8::basic::from_utf8(&out[..len])
+        .expect("removing ASCII separators preserves UTF-8")
+        .parse()
+        .map_err(|_| ParseFloatError::Syntax)
 }
 
 /// The hexadecimal path of Go `readFloat` and `atofHex`.
@@ -519,26 +557,27 @@ fn parse_hex_float(hex: &[u8], negative: bool) -> Result<f64, ParseFloatError> {
     let mut fraction_digits = 0i64;
     let mut seen_point = false;
     let mut seen_digit = false;
-    let mut separator = false;
     let mut sticky = false;
     for (index, &byte) in hex.iter().enumerate() {
+        let value = crate::go_hex::DIGITS[usize::from(byte)];
         let digit = match byte {
-            b'0'..=b'9' => byte - b'0',
-            b'a'..=b'f' => byte - b'a' + 10,
-            b'A'..=b'F' => byte - b'A' + 10,
+            _ if value < 16 => value,
             b'.' if !seen_point => {
                 seen_point = true;
                 continue;
             }
             b'_' => {
-                separator = true;
+                // Go treats the base prefix as a digit. Inside the
+                // mantissa, a separator can follow any digit but not a dot.
+                if index > 0 && hex[index - 1] == b'.'
+                    || !hex.get(index + 1).is_some_and(u8::is_ascii_hexdigit)
+                {
+                    return Err(ParseFloatError::Syntax);
+                }
                 continue;
             }
             b'p' | b'P' if seen_digit => {
-                let (exponent, exponent_separator) = parse_float_exponent(&hex[index + 1..])?;
-                if (separator || exponent_separator) && !valid_digit_separators(hex, true) {
-                    return Err(ParseFloatError::Syntax);
-                }
+                let exponent = parse_float_exponent(&hex[index + 1..])?;
                 let scale = (digits - digits.min(16) - fraction_digits)
                     .saturating_mul(4)
                     .saturating_add(exponent);
@@ -560,8 +599,8 @@ fn parse_hex_float(hex: &[u8], negative: bool) -> Result<f64, ParseFloatError> {
     Err(ParseFloatError::Syntax)
 }
 
-fn parse_float_exponent(bytes: &[u8]) -> Result<(i64, bool), ParseFloatError> {
-    let (negative, digits) = match bytes {
+fn parse_float_exponent(bytes: &[u8]) -> Result<i64, ParseFloatError> {
+    let (negative, mut digits) = match bytes {
         [b'-', digits @ ..] => (true, digits),
         [b'+', digits @ ..] => (false, digits),
         _ => (false, bytes),
@@ -569,20 +608,28 @@ fn parse_float_exponent(bytes: &[u8]) -> Result<(i64, bool), ParseFloatError> {
     if !digits.first().is_some_and(u8::is_ascii_digit) {
         return Err(ParseFloatError::Syntax);
     }
+    while let [b'0', rest @ ..] = digits {
+        digits = rest;
+        if let [b'_', tail @ ..] = rest {
+            if !tail.first().is_some_and(u8::is_ascii_digit) {
+                return Err(ParseFloatError::Syntax);
+            }
+            digits = tail;
+        }
+    }
     let mut exponent = 0;
-    let mut separator = false;
-    for &byte in digits {
+    for (index, &byte) in digits.iter().enumerate() {
         match byte {
             b'0'..=b'9' => {
                 if exponent < 10_000 {
                     exponent = 10 * exponent + i64::from(byte - b'0');
                 }
             }
-            b'_' => separator = true,
+            b'_' if digits.get(index + 1).is_some_and(u8::is_ascii_digit) => {}
             _ => return Err(ParseFloatError::Syntax),
         }
     }
-    Ok((if negative { -exponent } else { exponent }, separator))
+    Ok(if negative { -exponent } else { exponent })
 }
 
 fn round_hex_float(
@@ -723,6 +770,19 @@ mod tests {
     }
 
     #[test]
+    fn nineteen_significant_digits_across_the_u128_boundary() {
+        for (power, expected) in [
+            (127, "1.701411834604692317e+38"),
+            (128, "3.402823669209384635e+38"),
+            (-65, "2.710505431213761085e-20"),
+        ] {
+            let x = 2.0_f64.powi(power);
+            assert_eq!(format_float(x, b'e', 18, 64), expected);
+            assert_eq!(format_float(x, b'g', 19, 64), expected);
+        }
+    }
+
+    #[test]
     fn parse_float64_follows_go_syntax_and_range() {
         assert_eq!(parse_float64("1.5"), Ok(1.5));
         assert_eq!(parse_float64("-.5e1"), Ok(-5.0));
@@ -762,6 +822,23 @@ mod tests {
             parse_float64("0x1.fffffffffffff8p1023"),
             Err(ParseFloatError::Range)
         );
+    }
+
+    #[test]
+    fn float_separators_across_short_and_long_inputs() {
+        for n in [0, 8, 16, 32, 64, 801] {
+            let zeros = "0_".repeat(n);
+            assert_eq!(parse_float64(&format!("-1_25e-{zeros}2")), Ok(-1.25));
+            assert_eq!(parse_float64(&format!("0X_f.Fp+{zeros}4")), Ok(255.0));
+            for invalid in [
+                format!("1e{zeros}2_"),
+                format!("1_e{zeros}2"),
+                format!("0xa._bp{zeros}2"),
+                format!("0x1p-{zeros}1__0"),
+            ] {
+                assert_eq!(parse_float64(&invalid), Err(ParseFloatError::Syntax));
+            }
+        }
     }
 
     #[test]

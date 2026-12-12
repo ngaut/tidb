@@ -16,6 +16,7 @@
 //!
 //! See the module header of [`super`] for the package's boundaries.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -46,10 +47,10 @@ struct ExprCtxState {
     /// Always `Some` after a constructor returns; `Option` exists only so the
     /// option closures can run before Go's nil fallbacks fill it in.
     eval_ctx: Option<Arc<EvalContext>>,
-    charset: String,
-    collation: String,
-    default_collation_for_utf8mb4: String,
-    block_encryption_mode: String,
+    charset: Cow<'static, str>,
+    collation: Cow<'static, str>,
+    default_collation_for_utf8mb4: Cow<'static, str>,
+    block_encryption_mode: Cow<'static, str>,
     sysdate_is_now: bool,
     noop_funcs_mode: i64,
     rng: Arc<MysqlRng>,
@@ -83,8 +84,8 @@ pub fn with_eval_ctx(ctx: Arc<EvalContext>) -> ExprCtxOption {
 pub fn with_charset(charset: impl Into<String>, collation: impl Into<String>) -> ExprCtxOption {
     let (charset, collation) = (charset.into(), collation.into());
     ExprCtxOption::new(move |state| {
-        state.charset = charset;
-        state.collation = collation;
+        state.charset = Cow::Owned(charset);
+        state.collation = Cow::Owned(collation);
     })
 }
 
@@ -92,14 +93,14 @@ pub fn with_charset(charset: impl Into<String>, collation: impl Into<String>) ->
 #[must_use]
 pub fn with_default_collation_for_utf_8_mb_4(collation: impl Into<String>) -> ExprCtxOption {
     let collation = collation.into();
-    ExprCtxOption::new(move |state| state.default_collation_for_utf8mb4 = collation)
+    ExprCtxOption::new(move |state| state.default_collation_for_utf8mb4 = Cow::Owned(collation))
 }
 
 /// Go `WithBlockEncryptionMode`.
 #[must_use]
 pub fn with_block_encryption_mode(mode: impl Into<String>) -> ExprCtxOption {
     let mode = mode.into();
-    ExprCtxOption::new(move |state| state.block_encryption_mode = mode)
+    ExprCtxOption::new(move |state| state.block_encryption_mode = Cow::Owned(mode))
 }
 
 /// Go `WithSysDateIsNow`.
@@ -217,15 +218,16 @@ impl ExprContext {
     /// Go `NewExprContext`.
     #[must_use]
     pub fn new(opts: impl IntoIterator<Item = ExprCtxOption>) -> ExprContext {
-        let charset_info = tidb_charset::get_charset_info(tidb_mysql::charset::DefaultCharset)
-            .expect("mysql.DefaultCharset is always registered");
+        let (charset, collation) =
+            tidb_charset::charset::charset_names(tidb_mysql::charset::DefaultCharset)
+                .expect("mysql.DefaultCharset is always registered");
 
         let mut state = ExprCtxState {
             eval_ctx: None,
-            charset: charset_info.name,
-            collation: charset_info.default_collation,
-            default_collation_for_utf8mb4: tidb_mysql::charset::DefaultCollationName.to_owned(),
-            block_encryption_mode: DEF_BLOCK_ENCRYPTION_MODE.to_owned(),
+            charset,
+            collation,
+            default_collation_for_utf8mb4: Cow::Borrowed(tidb_mysql::charset::DefaultCollationName),
+            block_encryption_mode: Cow::Borrowed(DEF_BLOCK_ENCRYPTION_MODE),
             sysdate_is_now: DEF_SYSDATE_IS_NOW,
             noop_funcs_mode: tidb_opt_on_off_warn(DEF_TIDB_ENABLE_NOOP_FUNCS),
             // Go leaves `rng` nil and falls back to `mathutil.NewWithTime()`
@@ -253,7 +255,7 @@ impl ExprContext {
             // Go `contextutil.NewPlanCacheTracker(ctx.evalCtx)` followed by
             // `EnablePlanCache()`; the eval context's warning handler is the
             // sink it appends through.
-            let tracker = PlanCacheTracker::new(Arc::new(EvalCtxWarnSink(Arc::clone(eval_ctx))));
+            let tracker = PlanCacheTracker::new(eval_ctx.get_warn_handler().clone());
             tracker.enable_plan_cache();
             state.plan_cache_tracker = Some(Arc::new(tracker));
         }
@@ -443,20 +445,6 @@ impl ExprContext {
             }
         }
         self.apply(opts)
-    }
-}
-
-/// The warning sink Go reaches by passing the `EvalContext` itself to
-/// `contextutil.NewPlanCacheTracker`.
-struct EvalCtxWarnSink(Arc<EvalContext>);
-
-impl tidb_context::WarnAppender for EvalCtxWarnSink {
-    fn append_warning(&self, err: tidb_context::WarnErr) {
-        self.0.append_warning(err);
-    }
-
-    fn append_note(&self, err: tidb_context::WarnErr) {
-        self.0.append_note(err);
     }
 }
 

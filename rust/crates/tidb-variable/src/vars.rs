@@ -46,7 +46,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use tidb_fixcontrol::OptimizerFixControl;
 
-use crate::sysvar::{alias_of, get_sys_var, SysVarDef, ValidationError, SCOPE_SESSION};
+use crate::sysvar::{
+    SCOPE_SESSION, SysVarDef, ValidationError, alias_of, get_sys_var, sys_var_at,
+    sys_var_index_lookup,
+};
 
 /// Names a validation refusal the way the variable error surface reports it:
 /// Go's `ErrWrongTypeForVar` (1232), `ErrWrongValueForVar` (1231) and the
@@ -1523,14 +1526,15 @@ impl SessionVars {
     ///
     /// An unknown variable, or the variable's `SetSession` refusal.
     pub fn set_system_var_with_relaxed_validation(&mut self, name: &str, value: String) -> Result<(), VarError> {
-        let Some(def) = get_sys_var(name) else {
+        let Some(index) = sys_var_index_lookup(name) else {
             return Err(tidb_terror::MysqlError::from_terror(
                 &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
                     .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
             ));
         };
+        let def = sys_var_at(index);
         let value = def.validate_with_relaxed_validation(&value, SCOPE_SESSION);
-        self.set_session_from_hook(def.name.to_owned(), value)
+        self.set_session_from_hook(index, def, value)
     }
 
 
@@ -1959,21 +1963,24 @@ impl SessionVars {
         self.query_cop_store_limit
     }
 
-    /// Updates ONE registry-indexed slot of the session image after the
-    /// authoritative map changed. Statement-scoped save/restore pairs call
-    /// this a handful of times each, so a whole-image rebuild here would run
-    /// per statement -- the exact cost the image exists to avoid.
-    ///
-    /// `None` restores the registry default (the map no longer holds `name`).
-    fn note_system_change(&mut self, name: &str) {
-        let resolved = match self.systems.get(name) {
-            Some(value) => Some(Arc::from(value.as_str())),
-            None => None,
-        };
-        if let Some(index) = crate::sysvar::sys_var_index_lookup(name) {
-            if let Some(slot) = self.session_resolved.values.get_mut(index) {
-                *slot = resolved;
+    /// Update the authoritative value and its indexed read image together.
+    /// Repeated assignments still run the hooks and advance the generation.
+    fn store_system(&mut self, name: &str, index: Option<usize>, value: Cow<'_, str>) {
+        if !self.session_resolved.values.is_empty() {
+            let index = index.or_else(|| sys_var_index_lookup(name));
+            if let Some(slot) = index.and_then(|i| self.session_resolved.values.get_mut(i)) {
+                if slot.as_deref() != Some(value.as_ref()) {
+                    *slot = Some(Arc::from(value.as_ref()));
+                }
             }
+        }
+        if let Some(stored) = self.systems.get_mut(name) {
+            match value {
+                Cow::Owned(value) => *stored = value,
+                Cow::Borrowed(value) => value.clone_into(stored),
+            }
+        } else {
+            self.systems.insert(name.to_owned(), value.into_owned());
         }
     }
 
@@ -2417,12 +2424,13 @@ impl SessionVars {
     /// `ErrTruncatedWrongValue` (1292) to it, so the caller with the statement
     /// context in hand is the one that can report it.
     pub fn set_system(&mut self, name: &str, value: String) -> Result<bool, VarError> {
-        let def = get_sys_var(name).ok_or_else(|| {
+        let index = sys_var_index_lookup(name).ok_or_else(|| {
             tidb_terror::MysqlError::from_terror(
                 &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
                     .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
             )
         })?;
+        let def = sys_var_at(index);
         if def.is_read_only() {
             return Err(tidb_terror::MysqlError::from_terror(
                 &crate::variable_errors::ERR_INCORRECT_SCOPE.gen_with_stack_by_args(&[
@@ -2458,8 +2466,7 @@ impl SessionVars {
         let validated = def
             .validate_in_scope_with_lookup(&value, SCOPE_SESSION, Some(&lookup))
             .map_err(|error| validation_var_error(name, &value, error))?;
-        let key = name.to_ascii_lowercase();
-        self.set_session_from_hook(key, validated.value)?;
+        self.set_session_from_hook(index, def, validated.value)?;
         Ok(validated.truncated)
     }
 
@@ -2473,13 +2480,13 @@ impl SessionVars {
         name: &str,
         value: String,
     ) -> Result<(), VarError> {
-        if get_sys_var(name).is_none() {
+        let Some(index) = sys_var_index_lookup(name) else {
             return Err(tidb_terror::MysqlError::from_terror(
                 &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
                     .gen_with_stack_by_args(&[(name.to_ascii_lowercase()).into()]),
             ));
-        }
-        self.set_session_from_hook(name.to_ascii_lowercase(), value)
+        };
+        self.set_session_from_hook(index, sys_var_at(index), value)
     }
 
     /// Go `SysVar.SetSessionFromHook`: the variable's `SetSession` hook, the
@@ -2487,23 +2494,24 @@ impl SessionVars {
     /// validating [`Self::set_system`] and
     /// [`Self::set_system_var_without_validation`], so both writers keep the
     /// typed fields and derived variables in lockstep.
-    fn set_session_from_hook(&mut self, key: String, value: String) -> Result<(), VarError> {
+    fn set_session_from_hook(
+        &mut self,
+        index: usize,
+        def: &SysVarDef,
+        value: String,
+    ) -> Result<(), VarError> {
         // Go `SetSessionFromHook`: the variable's `SetSession` first (a
         // refusal stores nothing), then the value under its name and alias.
-        if let Some(hook) = get_sys_var(&key).and_then(|def| def.set_session) {
+        if let Some(hook) = def.set_session {
             hook(self, &value)?;
         }
         // Go `SetSessionFromHook`: the alias takes the SAME stored value, with
         // its own validation skipped -- `tx_isolation` and
         // `transaction_isolation` are one value under two spellings.
-        if let Some(other) = alias_of(&key) {
-            self.systems.insert(other.to_owned(), value.clone());
+        if let Some(other) = alias_of(def.name) {
+            self.store_system(other, None, Cow::Borrowed(&value));
         }
-        self.systems.insert(key.clone(), value.clone());
-        self.note_system_change(&key);
-        if let Some(other) = alias_of(&key) {
-            self.note_system_change(other);
-        }
+        self.store_system(def.name, Some(index), Cow::Owned(value));
         self.generation += 1;
         Ok(())
     }
@@ -2619,7 +2627,7 @@ impl SessionVars {
         // and answers 1115 `Unknown character set: '...'`; this parser
         // defers that check here, which is what makes `SET NAMES anyword` a
         // runtime error.
-        let Ok(charset_info) = tidb_charset::get_charset_info(charset) else {
+        let Ok(default) = tidb_charset::charset::default_collation_name(charset) else {
             return Err(tidb_terror::MysqlError::from_sql_error(
                 tidb_mysql::errors::SqlError::new(
                     tidb_mysql::errors::errcode::ErrUnknownCharacterSet,
@@ -2629,7 +2637,7 @@ impl SessionVars {
         };
         let collation = match collation {
             None if charset == "utf8mb4" => self.get_system("default_collation_for_utf8mb4")?,
-            None => charset_info.default_collation,
+            None => default.into_owned(),
             Some(name) => {
                 let collation = crate::sysvar::supported_collation(name, name)
                     .map_err(VarError::from_sql_error)?;
@@ -2864,9 +2872,8 @@ impl SessionVars {
     /// Go's charset `SetSession`: the charset's default collation becomes
     /// the paired collation variable's value.
     fn pair_default_collation(&mut self, collation_var: &'static str, value: &str) {
-        if let Ok(charset) = tidb_charset::get_charset_info(value) {
-            self.systems.insert(collation_var.to_owned(), charset.default_collation.to_owned());
-            self.note_system_change(collation_var);
+        if let Ok(default) = tidb_charset::charset::default_collation_name(value) {
+            self.store_system(collation_var, None, default);
         }
     }
 
@@ -2874,8 +2881,7 @@ impl SessionVars {
     /// paired charset variable's value.
     fn pair_owning_charset(&mut self, charset_var: &'static str, value: &str) {
         if let Ok(collation) = tidb_charset::get_collation_by_name(value) {
-            self.systems.insert(charset_var.to_owned(), collation.charset_name.to_owned());
-            self.note_system_change(charset_var);
+            self.store_system(charset_var, None, Cow::Owned(collation.charset_name));
         }
     }
 
@@ -3314,6 +3320,34 @@ impl SessionVars {
     }
 }
 
+
+#[cfg(test)]
+#[test]
+fn charset_writes_update_both_session_views() {
+    let mut vars = SessionVars::new();
+    vars.session_resolved = SessionVars::build_session_image(&vars.systems);
+    for (input, charset, collation) in [
+        ("UTF8MB3", "utf8", "utf8_bin"),
+        ("utf8", "utf8", "utf8_bin"),
+        ("utf8mb4", "utf8mb4", "utf8mb4_bin"),
+    ] {
+        let generation = vars.generation();
+        vars.set_system("CHARACTER_SET_CONNECTION", input.to_owned())
+            .unwrap();
+        assert_eq!(vars.generation(), generation + 1);
+        assert!(vars
+            .set_system("character_set_connection", "unknown".to_owned())
+            .is_err());
+        assert_eq!(vars.generation(), generation + 1);
+        for (name, expected) in [
+            ("character_set_connection", charset),
+            ("collation_connection", collation),
+        ] {
+            assert_eq!(vars.stored_session_value(name), Some(expected));
+            assert_eq!(vars.system_value(name).unwrap(), expected);
+        }
+    }
+}
 
 #[cfg(test)]
 mod global_initial_value_tests {

@@ -117,7 +117,7 @@ pub use collation::{
     collation_to_proto, compatible_collate, get_binary_collator, get_binary_collator_slice,
     get_collator, get_collator_by_id, get_collator_with_mode, get_supported_collation_by_name,
     is_bin_collation, is_ci_collation, is_default_collation_for_utf8mb4, is_pad_space_collation,
-    new_collation_enabled, proto_to_collation, restore_collation_id_if_needed,
+    new_collation_enabled, proto_to_collation, proto_to_collation_name, restore_collation_id_if_needed,
     rewrite_new_collation_id_if_needed, set_new_collation_enabled_for_test,
     substitute_missing_collation_to_default, supported_collations, CollationError, Collator,
     WildcardPattern, DEFAULT_LEN,

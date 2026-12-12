@@ -27,11 +27,7 @@ use tidb_stringutil::{
     do_match_binary, do_match_customized, PatternType,
 };
 
-use crate::charset::{
-    get_collation_by_id as charset_collation_by_id,
-    get_collation_by_name as charset_collation_by_name,
-    get_supported_collations as charset_supported_collations,
-};
+use crate::charset::get_collation_by_name as charset_collation_by_name;
 pub use tidb_charset::charset::{
     exact_new_collation, is_bin_collation, new_collation_enabled, set_new_collation_enabled_for_test,
 };
@@ -150,6 +146,7 @@ impl Collator {
     }
 
     /// Returns the source upper bound for a key.
+    #[inline]
     pub fn max_key_len(self, value: &[u8]) -> usize {
         match self {
             Self::New(collation) => collation.max_key_len(value),
@@ -233,6 +230,7 @@ pub fn get_binary_collator_slice(length: usize) -> Vec<Collator> {
 }
 
 /// Resolves a numeric ID, falling back exactly as the Go package does.
+#[inline]
 pub fn get_collator_by_id(id: i32) -> Collator {
     if !new_collation_enabled() {
         return Collator::DerivedBinary;
@@ -243,9 +241,13 @@ pub fn get_collator_by_id(id: i32) -> Collator {
 
 /// Resolves an ID to its name, with TiDB's default fallback.
 pub fn collation_id_to_name(id: i32) -> String {
-    charset_collation_by_id(id)
-        .map(|row| row.name)
-        .unwrap_or_else(|_| Collation::DEFAULT.name().to_owned())
+    registered_name(id).into_owned()
+}
+
+#[inline]
+fn registered_name(id: i32) -> Cow<'static, str> {
+    tidb_charset::charset::get_collation_name_by_id(id)
+        .unwrap_or(Cow::Borrowed(Collation::DEFAULT.name()))
 }
 
 /// Resolves a name to its ID, with TiDB's default fallback.
@@ -292,25 +294,15 @@ const IMPLEMENTED_COLLATIONS: [Collation; 16] = [
     Collation::Gb18030ChineseCi,
 ];
 
+#[inline]
 fn implemented_collation(id: i32) -> Option<Collation> {
     IMPLEMENTED_COLLATIONS.into_iter().find(|c| c.id() == id)
 }
 
 /// Returns the collations exposed by the active mode.
-pub fn supported_collations() -> Vec<CollationInfo> {
-    if !new_collation_enabled() {
-        return charset_supported_collations();
-    }
-    let mut rows: Vec<_> = IMPLEMENTED_COLLATIONS
-        .into_iter()
-        .filter(|&c| c != Collation::Utf8Mb4ZhPinyinTiDbAsCs)
-        .map(|collation| {
-            charset_collation_by_name(collation.name())
-                .expect("implemented collation must exist in parser registry")
-        })
-        .collect();
-    rows.sort_by(|left, right| left.name.cmp(&right.name));
-    rows
+#[inline]
+pub fn supported_collations() -> Cow<'static, std::sync::Arc<[CollationInfo]>> {
+    tidb_charset::charset::collation_inventory(new_collation_enabled())
 }
 
 /// Whether this is a default UTF8MB4 collation accepted by TiDB migration.
@@ -364,7 +356,13 @@ pub fn collation_to_proto(name: &str) -> i32 {
 
 /// Converts a protocol ID to its collation name.
 pub fn proto_to_collation(id: i32) -> String {
-    collation_id_to_name(restore_collation_id_if_needed(id))
+    proto_to_collation_name(id).into_owned()
+}
+
+/// Resolves a protocol ID without copying built-in collation names.
+#[inline]
+pub fn proto_to_collation_name(id: i32) -> Cow<'static, str> {
+    registered_name(restore_collation_id_if_needed(id))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -420,6 +418,7 @@ impl WildcardPattern {
     }
 
     /// Matches arbitrary Go-string bytes against the compiled pattern.
+    #[inline]
     pub fn is_match(&self, value: &[u8]) -> bool {
         match &self.weights {
             PatternWeights::Binary(weights) => do_match_binary(value, weights, &self.types),
@@ -598,6 +597,7 @@ impl CollationCollator for Collation {
     }
 
     /// Returns the exact upper bound exposed by the corresponding Go collator.
+    #[inline]
     fn max_key_len(self, value: &[u8]) -> usize {
         match self {
             Self::Binary
@@ -722,7 +722,8 @@ fn encoded_binary_compare(encoding: Encoding, left: &[u8], right: &[u8]) -> Orde
     left.len().cmp(&right.len())
 }
 
-fn trim_trailing_spaces(mut value: &[u8]) -> &[u8] {
+#[inline]
+pub(crate) fn trim_trailing_spaces(mut value: &[u8]) -> &[u8] {
     if value.last() != Some(&b' ') {
         return value;
     }
@@ -738,6 +739,7 @@ fn trim_trailing_spaces(mut value: &[u8]) -> &[u8] {
     value
 }
 
+#[inline]
 pub(crate) fn decode_rune(value: &[u8]) -> Result<(u32, usize), ()> {
     let first = *value.first().ok_or(())?;
     if first < 0x80 {
@@ -771,12 +773,72 @@ pub(crate) fn decode_rune(value: &[u8]) -> Result<(u32, usize), ()> {
     }
 }
 
+#[inline]
 pub(crate) fn go_rune_count(value: &[u8]) -> usize {
-    let mut index = 0;
-    let mut count = 0;
-    while index < value.len() {
-        index += rune_width(&value[index..]);
-        count += 1;
+    // Valid UTF-8 sequences cannot overlap. Count every byte, subtracting
+    // only the tails of complete, valid sequences. This also implements Go's
+    // rule that each byte of a malformed sequence counts once.
+    if value.len() <= 1 {
+        return value.len();
+    }
+    match *value {
+        [a, b] => return 2 - extra::<1>(&[a, b, 0, 0]),
+        [a, b, c] => return 3 - extra::<2>(&[a, b, c, 0, 0]),
+        _ => (),
+    }
+    if value[..value.len() - 1].is_ascii() {
+        return value.len();
+    }
+    // Fixed-size blocks let the compiler check independent lead positions
+    // in parallel. E0/ED exclude overlong encodings and UTF-16 surrogates.
+    // F0/F4 keep four-byte encodings within U+10000..=U+10FFFF.
+    #[inline(always)]
+    fn extra<const N: usize>(block: &[u8]) -> usize {
+        let mut extra = 0u8;
+        for i in 0..N {
+            let lead = block[i];
+            let b = block[i + 1];
+            let c = block[i + 2];
+            let d = block[i + 3];
+            let two = (0xc2..=0xdf).contains(&lead);
+            let three = (lead >> 4 == 14)
+                & ((lead != 0xe0) | (b >= 0xa0))
+                & ((lead != 0xed) | (b < 0xa0))
+                & (c & 0xc0 == 0x80);
+            let four = (0xf0..=0xf4).contains(&lead)
+                & ((lead != 0xf0) | (b >= 0x90))
+                & ((lead != 0xf4) | (b < 0x90))
+                & (c & 0xc0 == 0x80)
+                & (d & 0xc0 == 0x80);
+            extra += (u8::from(two) + 2 * u8::from(three) + 3 * u8::from(four))
+                * u8::from(b & 0xc0 == 0x80);
+        }
+        usize::from(extra)
+    }
+    let mut count = value.len();
+    let mut rest = value;
+    while rest.len() >= 19 {
+        count -= extra::<16>(rest);
+        rest = &rest[16..];
+    }
+    // The final block needs three bytes of lookahead. Zero padding cannot
+    // complete a sequence. Only an 18-byte remainder can have a lead
+    // beyond the first 16 positions with a continuation after it.
+    let mut last = [0; 19];
+    match rest.len() {
+        n @ 4..=8 => {
+            last[..4].copy_from_slice(&rest[..4]);
+            last[n - 4..n].copy_from_slice(&rest[n - 4..]);
+        }
+        n @ 9..=16 => {
+            last[..8].copy_from_slice(&rest[..8]);
+            last[n - 8..n].copy_from_slice(&rest[n - 8..]);
+        }
+        n => last[..n].copy_from_slice(rest),
+    }
+    count -= extra::<16>(&last);
+    if rest.len() == 18 {
+        count -= rune_width(&rest[16..]) - 1;
     }
     count
 }
@@ -825,8 +887,14 @@ fn general_ci_key(value: &[u8], trim: bool) -> Vec<u8> {
     } else {
         value
     };
-    let mut key = Vec::with_capacity(value.len());
-    for rune in valid_utf8_prefix(value).chars() {
+    let text = valid_utf8_prefix(value);
+    let capacity = if text.is_ascii() {
+        text.len() * 2
+    } else {
+        text.len()
+    };
+    let mut key = Vec::with_capacity(capacity);
+    for rune in text.chars() {
         key.extend_from_slice(&general_weight(rune as u32).to_be_bytes());
     }
     key
@@ -860,8 +928,9 @@ fn gb18030_chinese_ci_key(value: &[u8]) -> Vec<u8> {
         return value.to_ascii_uppercase();
     }
 
-    let mut key = Vec::with_capacity(value.len() * 2);
-    for rune in valid_utf8_prefix(value).chars() {
+    let text = valid_utf8_prefix(value);
+    let mut key = Vec::with_capacity(text.len() * 2);
+    for rune in text.chars() {
         let weight = gb18030_chinese_ci_weight(rune as u32);
         let packed = weight.to_be_bytes();
         if weight <= 0xff {
@@ -897,8 +966,9 @@ fn gbk_chinese_ci_key(value: &[u8]) -> Vec<u8> {
 
     // ASCII contributes one byte per rune. All other runes occupy at least
     // two UTF-8 bytes and contribute at most two key bytes.
-    let mut key = Vec::with_capacity(value.len());
-    for rune in valid_utf8_prefix(value).chars() {
+    let text = valid_utf8_prefix(value);
+    let mut key = Vec::with_capacity(text.len());
+    for rune in text.chars() {
         let [high, low] = (gbk_chinese_ci_weight(rune as u32) as u16).to_be_bytes();
         if high != 0 {
             key.push(high);
@@ -937,6 +1007,7 @@ fn gb18030_chinese_ci_weight(codepoint: u32) -> u32 {
     )
 }
 
+#[inline]
 fn uca_weight(codepoint: u32) -> (u64, u64) {
     let codepoint = codepoint as usize;
     if codepoint > 0xFFFF {
@@ -955,6 +1026,7 @@ fn uca_weight(codepoint: u32) -> (u64, u64) {
         .expect("generated UCA 4.0 long-rune marker must have an expansion record")
 }
 
+#[inline(always)]
 fn uca_0900_weight(codepoint: u32) -> (u64, u64) {
     let Ok(index) = usize::try_from(codepoint) else {
         return (0xFFFD, 0);
@@ -1039,6 +1111,7 @@ impl<'a> UcaCursor<'a> {
         }
     }
 
+    #[inline(always)]
     fn refill(&mut self, weight: &impl Fn(u32) -> (u64, u64)) -> Result<(), ()> {
         if self.packed != 0 {
             return Ok(());
@@ -1077,10 +1150,9 @@ const fn ascii_uca_weights(table: &[[u8; 8]]) -> [u16; 128] {
     let mut index = 0;
     while index < result.len() {
         let packed = u64::from_le_bytes(table[index]);
-        // A zero entry sends ignorable or expanding runes to the cursor.
-        if packed <= u16::MAX as u64 && packed != 0xfffd {
-            result[index] = packed as u16;
-        }
+        // ASCII has no expansions. Zero denotes an ignorable codepoint.
+        assert!(packed <= u16::MAX as u64 && packed != 0xfffd);
+        result[index] = packed as u16;
         index += 1;
     }
     result
@@ -1097,8 +1169,9 @@ fn weighted_compare(
         if !(a | b).is_ascii() {
             break;
         }
-        let a = ascii_weights[usize::from(a)];
-        let b = ascii_weights[usize::from(b)];
+        // Both bytes are ASCII. Masking makes the index bound explicit.
+        let a = ascii_weights[usize::from(a & 0x7f)];
+        let b = ascii_weights[usize::from(b & 0x7f)];
         if a == 0 || b == 0 {
             break;
         }
@@ -1139,16 +1212,30 @@ fn unicode_0400_key(value: &[u8], trim: bool) -> Vec<u8> {
     } else {
         value
     };
-    weighted_key(value, uca_weight)
+    weighted_key(value, uca_weight, &UCA_0400_ASCII)
 }
 
 fn unicode_0900_key(value: &[u8]) -> Vec<u8> {
-    weighted_key(value, uca_0900_weight)
+    weighted_key(value, uca_0900_weight, &UCA_0900_ASCII)
 }
 
-fn weighted_key(value: &[u8], weight: impl Fn(u32) -> (u64, u64)) -> Vec<u8> {
-    let mut key = Vec::with_capacity(value.len() * 2);
-    for rune in valid_utf8_prefix(value).chars() {
+fn weighted_key(
+    value: &[u8],
+    weight: impl Fn(u32) -> (u64, u64),
+    ascii_weights: &[u16; 128],
+) -> Vec<u8> {
+    let text = valid_utf8_prefix(value);
+    let mut key = Vec::with_capacity(text.len() * 2);
+    if text.is_ascii() {
+        for byte in text.bytes() {
+            let w = ascii_weights[usize::from(byte & 0x7f)];
+            if w != 0 {
+                key.extend_from_slice(&w.to_be_bytes());
+            }
+        }
+        return key;
+    }
+    for rune in text.chars() {
         let (first, second) = weight(rune as u32);
         for mut packed in [first, second] {
             while packed != 0 {
@@ -1181,6 +1268,29 @@ mod tests {
         Collation, GB18030_CHINESE_CI, GBK_CHINESE_CI, GENERAL_CI, UNICODE_0400, UNICODE_0400_LONG,
         UNICODE_0900, UNICODE_0900_LONG,
     };
+
+    #[test]
+    fn rune_count_handles_split_and_malformed_sequences() {
+        for offset in 0..32 {
+            for bytes in [
+                "é語😀".as_bytes(),
+                b"\xe0\x9f\xbf\xed\xa0\x80",
+                b"\xf0\x8f\xbf\xbf\xf4\x90\x80\x80",
+                b"\xc2\xc2\x80",
+            ] {
+                let mut input = vec![b'a'; offset];
+                input.extend_from_slice(bytes);
+                for end in offset..=input.len() {
+                    let raw = &input[..end];
+                    let expected: usize = raw
+                        .utf8_chunks()
+                        .map(|part| part.valid().chars().count() + part.invalid().len())
+                        .sum();
+                    assert_eq!(super::go_rune_count(raw), expected, "{raw:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn chinese_ci_ascii_keys_follow_weight_tables() {

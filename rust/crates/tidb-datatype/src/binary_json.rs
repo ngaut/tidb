@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -1580,15 +1581,21 @@ impl BinaryJSON {
 
     /// Decodes an embedded MySQL date, datetime, or timestamp.
     pub fn as_time(&self, fsp: i64) -> Result<Time, BinaryJSONError> {
-        let kind = match self.type_code {
+        Self::decode_time(self.type_code, &self.value, fsp)
+    }
+
+    /// Reads a native temporal from a borrowed JSON column payload.
+    #[doc(hidden)]
+    #[inline]
+    pub fn decode_time(type_code: u8, payload: &[u8], fsp: i64) -> Result<Time, BinaryJSONError> {
+        let kind = match type_code {
             JSON_TYPE_CODE_DATE => TimeType::Date,
             JSON_TYPE_CODE_DATETIME => TimeType::DateTime,
             JSON_TYPE_CODE_TIMESTAMP => TimeType::Timestamp,
             _ => return Err(BinaryJSONError::InvalidBinary),
         };
         let raw = u64::from_le_bytes(
-            self.value
-                .as_ref()
+            payload
                 .try_into()
                 .map_err(|_| BinaryJSONError::InvalidBinary)?,
         );
@@ -1608,11 +1615,21 @@ impl BinaryJSON {
 
     /// Decodes an embedded MySQL TIME duration.
     pub fn as_duration(&self) -> Result<MySqlDuration, BinaryJSONError> {
-        if self.type_code != JSON_TYPE_CODE_DURATION || self.value.len() != 12 {
+        Self::decode_duration(self.type_code, &self.value)
+    }
+
+    /// Reads a native duration from a borrowed JSON column payload.
+    #[doc(hidden)]
+    #[inline]
+    pub fn decode_duration(
+        type_code: u8,
+        payload: &[u8],
+    ) -> Result<MySqlDuration, BinaryJSONError> {
+        if type_code != JSON_TYPE_CODE_DURATION || payload.len() != 12 {
             return Err(BinaryJSONError::InvalidBinary);
         }
-        let nanoseconds = i64::from_le_bytes(self.value[..8].try_into().unwrap());
-        let fsp = u32::from_le_bytes(self.value[8..].try_into().unwrap());
+        let nanoseconds = i64::from_le_bytes(payload[..8].try_into().unwrap());
+        let fsp = u32::from_le_bytes(payload[8..].try_into().unwrap());
         Ok(MySqlDuration::from_raw_parts(nanoseconds, i64::from(fsp)))
     }
 
@@ -1728,6 +1745,7 @@ impl BinaryJSON {
         encode_node(node, 0)
     }
 
+    #[inline]
     pub(crate) fn view(&self) -> BinaryJSONRef<'_> {
         BinaryJSONRef {
             type_code: self.type_code,
@@ -1735,12 +1753,14 @@ impl BinaryJSON {
         }
     }
 
+    #[inline]
     pub(crate) fn canonical_view(&self) -> Option<BinaryJSONRef<'_>> {
         EncodedJSONLayout(self.layout())
             .is_canonical()
             .then(|| self.view())
     }
 
+    #[inline]
     fn layout(&self) -> BinaryLayout {
         *self.layout.get_or_init(|| self.view().checked_layout())
     }
@@ -1960,6 +1980,35 @@ impl BinaryJSON {
         Ok(self)
     }
 
+    /// Finalizes a merge of canonical inputs with no recursive object merges.
+    /// Arrays contribute their children. Other inputs gain an array parent.
+    pub(crate) fn finish_flattened_array(mut self, values: &[Self]) -> Result<Self, BinaryJSONError> {
+        let mut depth = 1;
+        let mut known = true;
+        for value in values {
+            match value.type_code {
+                JSON_TYPE_CODE_ARRAY => match value.layout() {
+                    BinaryLayout::Validated(layout) => depth = depth.max(usize::from(layout.depth)),
+                    // Already within the limit. Defer walking it until depth is requested.
+                    _ => known = false,
+                },
+                JSON_TYPE_CODE_OBJECT => {
+                    depth = depth.max(value.element_depth()? + 1);
+                    if depth > MAX_JSON_DEPTH + 1 {
+                        return Err(BinaryJSONError::TooDeep);
+                    }
+                }
+                _ => depth = depth.max(2),
+            }
+        }
+        self.layout = OnceLock::from(if known {
+            BinaryLayout::Validated(ValidatedLayout { canonical: true, depth: depth as u8 })
+        } else {
+            BinaryLayout::Canonical
+        });
+        Ok(self)
+    }
+
     /// Validates the complete binary layout and records whether object keys are sorted.
     pub fn validate_layout(mut self) -> Result<Self, BinaryJSONError> {
         match self.layout() {
@@ -2129,8 +2178,40 @@ impl BinaryJSON {
                 }
                 copy_json_text(bytes)
             }
-            None => Ok(self.to_string()),
+            None => Ok(self.marshal_json()),
         }
+    }
+
+    /// TiDB's MarshalJSON text. Return the renderer's buffer directly
+    /// when the caller needs an owned container representation.
+    pub fn marshal_json(&self) -> String {
+        self.canonical_view()
+            .filter(|v| matches!(v.type_code, JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT))
+            .and_then(|v| render_json_container(v).ok())
+            .unwrap_or_else(|| self.to_string())
+    }
+
+    /// Temporal casts consume text while the original payload is still alive.
+    #[inline]
+    #[doc(hidden)]
+    pub fn unquoted_text(&self) -> Result<Cow<'_, str>, BinaryJSONError> {
+        Self::unquote_payload(self.type_code, &self.value)
+            .unwrap_or_else(|| Ok(Cow::Owned(self.marshal_json())))
+    }
+
+    /// Borrows unescaped JSON strings. A missing string frame requires the full JSON renderer.
+    #[doc(hidden)]
+    #[inline]
+    pub fn unquote_payload(
+        type_code: u8,
+        value: &[u8],
+    ) -> Option<Result<Cow<'_, str>, BinaryJSONError>> {
+        let bytes = BinaryJSONRef { type_code, value }.string_bytes()?;
+        Some(
+            simdutf8::basic::from_utf8(bytes)
+                .map_err(|_| BinaryJSONError::InvalidBinary)
+                .and_then(unquote_text),
+        )
     }
 }
 
@@ -3006,7 +3087,8 @@ impl<'a> JSONContainer<'a> {
         Ok(BinaryJSONRef { value, ..child })
     }
 
-    fn child_payload(self, index: usize) -> Result<BinaryJSONRef<'a>, BinaryJSONError> {
+    #[inline]
+    pub(crate) fn child_payload(self, index: usize) -> Result<BinaryJSONRef<'a>, BinaryJSONError> {
         let entry = self.value_entries + index * VALUE_ENTRY_SIZE;
         self.child_from_entry(self.value[entry..entry + VALUE_ENTRY_SIZE].try_into().unwrap())
     }
@@ -3610,10 +3692,26 @@ fn append_typed_entries<'a>(
 impl fmt::Display for BinaryJSON {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(view) = self.canonical_view() {
-            if view.type_code == JSON_TYPE_CODE_OBJECT && view.value.len() <= 16 * 1024 {
-                let mut text = String::with_capacity(view.value.len());
-                format_json_ref(view, &mut text, &mut Vec::new())?;
-                return formatter.write_str(&text);
+            // Buffer small containers to avoid formatter calls for every
+            // delimiter. Stream large documents to bound temporary storage.
+            if matches!(view.type_code, JSON_TYPE_CODE_OBJECT | JSON_TYPE_CODE_ARRAY)
+                && view.value.len() <= 64 * 1024
+            {
+                if view.value == EMPTY_JSON_CONTAINER {
+                    return formatter.write_str(if view.type_code == JSON_TYPE_CODE_ARRAY {
+                        "[]"
+                    } else {
+                        "{}"
+                    });
+                }
+                if view.type_code == JSON_TYPE_CODE_ARRAY
+                    && (view.value.len() <= HEADER_SIZE + 2 * VALUE_ENTRY_SIZE
+                        || (view.value.len() <= HEADER_SIZE + 2 * (VALUE_ENTRY_SIZE + 8)
+                            && view.value.get(HEADER_SIZE) != Some(&JSON_TYPE_CODE_STRING)))
+                {
+                    return format_json_root(view, formatter);
+                }
+                return formatter.write_str(&render_json_container(view)?);
             }
             return format_json_root(view, formatter);
         }
@@ -3663,6 +3761,12 @@ impl BinaryJSON {
     }
 }
 
+fn render_json_container(view: BinaryJSONRef<'_>) -> Result<String, fmt::Error> {
+    let mut text = String::with_capacity(view.value.len().min(64 * 1024));
+    format_json_ref(view, &mut text, &mut Vec::new())?;
+    Ok(text)
+}
+
 fn format_json_root(value: BinaryJSONRef<'_>, output: &mut impl fmt::Write) -> fmt::Result {
     if let Some(bytes) = value.string_bytes().filter(|bytes| bytes.len() <= 96) {
         let text = simdutf8::basic::from_utf8(bytes).map_err(|_| fmt::Error)?;
@@ -3700,7 +3804,11 @@ fn format_json_ref(
                     write_json_key(key, output)?;
                 }
                 let child = container.child_from_entry(entry).map_err(|_| fmt::Error)?;
-                format_json_ref(child, output, float_buffer)?;
+                if child.type_code == JSON_TYPE_CODE_STRING {
+                    write_json_string_value(child, output)?;
+                } else {
+                    format_json_ref(child, output, float_buffer)?;
+                }
             }
             output.write_char(if is_object { '}' } else { ']' })
         }
@@ -3721,11 +3829,7 @@ fn format_json_ref(
             let number = f64::from_le_bytes(*value.value.first_chunk::<8>().ok_or(fmt::Error)?);
             output.write_str(format_float64(number, float_buffer).ok_or(fmt::Error)?)
         }
-        JSON_TYPE_CODE_STRING => {
-            let bytes = value.string_bytes().ok_or(fmt::Error)?;
-            let text = simdutf8::basic::from_utf8(bytes).map_err(|_| fmt::Error)?;
-            write_json_string(text, output)
-        }
+        JSON_TYPE_CODE_STRING => write_json_string_value(value, output),
         JSON_TYPE_CODE_OPAQUE => {
             let (&type_code, payload) = value.value.split_first().ok_or(fmt::Error)?;
             let (length, prefix) = decode_uvarint(payload).map_err(|_| fmt::Error)?;
@@ -3825,11 +3929,21 @@ const fn small_float_fractions() -> [([u8; 8], usize); 256] {
 }
 
 /// Removes surrounding quotes and MySQL JSON escape sequences.
+#[inline]
 pub fn unquote_string(text: &str) -> Result<String, BinaryJSONError> {
-    if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
-        return unquote_json_string(&text[1..text.len() - 1]);
+    unquote_text(text).map(Cow::into_owned)
+}
+
+#[inline]
+fn unquote_text(text: &str) -> Result<Cow<'_, str>, BinaryJSONError> {
+    if matches!(text.as_bytes(), [b'"', .., b'"']) {
+        let inner = &text[1..text.len() - 1];
+        if memchr::memchr(b'\\', inner.as_bytes()).is_some() {
+            return unquote_json_string(inner).map(Cow::Owned);
+        }
+        return Ok(Cow::Borrowed(inner));
     }
-    Ok(text.to_owned())
+    Ok(Cow::Borrowed(text))
 }
 
 /// Quotes a JSON path key, leaving an unescaped ECMAScript identifier bare.
@@ -3868,17 +3982,62 @@ pub fn json_marshal_string_bytes_to(bytes: &[u8]) -> String {
     output
 }
 
+// Short strings inside containers can be written directly without setting up
+// the block escape buffer. Reuse the same ASCII escape table as longer text.
+#[inline]
+fn write_json_string_value(value: BinaryJSONRef<'_>, output: &mut impl fmt::Write) -> fmt::Result {
+    let bytes = value.string_bytes().ok_or(fmt::Error)?;
+    if bytes.len() <= 16 && bytes.is_ascii() {
+        output.write_char('"')?;
+        for &byte in bytes {
+            if byte < 0x20 || matches!(byte, b'"' | b'\\') {
+                write_ascii_escape(byte, output)?;
+            } else {
+                output.write_char(char::from(byte))?;
+            }
+        }
+        return output.write_char('"');
+    }
+    let text = simdutf8::basic::from_utf8(bytes).map_err(|_| fmt::Error)?;
+    write_json_string(text, output)
+}
+
+#[inline]
+fn write_ascii_escape(byte: u8, output: &mut impl fmt::Write) -> fmt::Result {
+    let (escape, n) = ASCII_JSON_ESCAPES[usize::from(byte)];
+    for &b in &escape[..n] {
+        output.write_char(char::from(b))?;
+    }
+    Ok(())
+}
+
 fn write_json_string(text: &str, output: &mut impl fmt::Write) -> fmt::Result {
     output.write_char('"')?;
-    write_json_string_content(text, output)?;
+    if text.len() <= 16 {
+        for c in text.chars() {
+            match c {
+                '\0'..='\x1f' | '"' | '\\' => write_ascii_escape(c as u8, output)?,
+                '\u{2028}' => output.write_str(r"\u2028")?,
+                '\u{2029}' => output.write_str(r"\u2029")?,
+                _ => output.write_char(c)?,
+            }
+        }
+    } else {
+        write_json_string_content(text, output)?;
+    }
     output.write_char('"')
 }
 
 fn write_short_json_string(text: &str, output: &mut impl fmt::Write) -> fmt::Result {
     let bytes = text.as_bytes();
     let (blocks, tail) = bytes.as_chunks::<16>();
-    if blocks.iter().all(|&block| !may_contain_escape(block))
-        && tail.iter().all(|&byte| byte >= 0x20 && !matches!(byte, b'"' | b'\\' | 0xe2))
+    if blocks
+        .iter()
+        .enumerate()
+        .all(|(i, &block)| !may_contain_escape(block, &bytes[(i + 1) * 16..]))
+        && tail
+            .iter()
+            .all(|&byte| byte >= 0x20 && !matches!(byte, b'"' | b'\\' | 0xe2))
     {
         let mut quoted = [b'"'; 98];
         quoted[1..1 + bytes.len()].copy_from_slice(bytes);
@@ -3902,13 +4061,33 @@ fn write_json_string_content(text: &str, output: &mut impl fmt::Write) -> fmt::R
     let bytes = text.as_bytes();
     let (blocks, tail) = bytes.as_chunks::<16>();
     let mut start = 0;
-    for (i, block) in blocks.iter().enumerate() {
-        if may_contain_escape(*block) {
-            let offset = i * block.len();
-            write_json_escape_block(text, offset, block, output, &mut start)?;
+    const SMALL: usize = 16 * 6 + 4;
+    const LARGE: usize = 64 * 6 + 4;
+    let mut i = 0;
+    while i < blocks.len() {
+        let offset = i * 16;
+        let block = blocks[i];
+        i += 1;
+        if !may_contain_escape(block, &bytes[i * 16..]) {
+            continue;
+        }
+        // Batch dense runs. Keep the small buffer for isolated escapes.
+        if i + 3 <= blocks.len() && may_contain_escape(blocks[i], &bytes[(i + 1) * 16..]) {
+            i += 3;
+            write_json_escape_block::<LARGE>(
+                text,
+                offset,
+                &bytes[offset..i * 16],
+                output,
+                &mut start,
+            )?;
+        } else {
+            write_json_escape_block::<SMALL>(text, offset, &block, output, &mut start)?;
         }
     }
-    write_json_escape_block(text, bytes.len() - tail.len(), tail, output, &mut start)?;
+    if !tail.is_empty() {
+        write_json_escape_block::<SMALL>(text, bytes.len() - tail.len(), tail, output, &mut start)?;
+    }
     if start < text.len() {
         output.write_str(&text[start..])?;
     }
@@ -3916,7 +4095,7 @@ fn write_json_string_content(text: &str, output: &mut impl fmt::Write) -> fmt::R
 }
 
 #[inline]
-fn may_contain_escape(block: [u8; 16]) -> bool {
+fn may_contain_escape(block: [u8; 16], rest: &[u8]) -> bool {
     // Check every byte lane at once. Borrow across lanes may flag an extra
     // byte, which the exact byte scan below handles.
     const ONES: u128 = u128::from_ne_bytes([1; 16]);
@@ -3927,20 +4106,27 @@ fn may_contain_escape(block: [u8; 16]) -> bool {
         let lanes = bytes ^ (ONES * byte);
         lanes.wrapping_sub(ONES) & !lanes & HIGH != 0
     };
-    below_space != 0 || has(u128::from(b'"')) || has(u128::from(b'\\')) || has(0xe2)
+    if below_space != 0 || has(u128::from(b'"')) || has(u128::from(b'\\')) {
+        return true;
+    }
+    // U+2028 and U+2029 start with E2 and end in A8 or A9. The
+    // final byte can be up to two bytes into the next block.
+    has(0xe2)
+        && ((has(0x80) && (has(0xa8) || has(0xa9)))
+            || matches!(rest, [0xa8 | 0xa9, ..] | [0x80, 0xa8 | 0xa9, ..]))
 }
 
-fn write_json_escape_block(
+fn write_json_escape_block<const N: usize>(
     text: &str,
     offset: usize,
     block: &[u8],
     output: &mut impl fmt::Write,
     start: &mut usize,
 ) -> fmt::Result {
-    // At most six output bytes per byte in a 16-byte block. Copy the
+    // At most six output bytes per byte in each block. Copy the
     // prefix from earlier blocks directly before collecting local escapes.
     // Leave enough room for a six-byte store at the last short escape.
-    let mut escaped = [0; 100];
+    let mut escaped = [0; N];
     let mut len = 0;
     buffer_json_escapes(text, offset, block, output, start, &mut escaped, &mut len)?;
     if len != 0 {
@@ -5884,7 +6070,21 @@ mod tests {
             json_marshal_string_to(text),
             r#""123456789012345\u2028€\u2029\"\n""#,
         );
-        for width in [0, 15, 80, 96] {
+        let nested = r#"["a", "\u001f", "\\", "\"", "\u2028", "語"]"#;
+        assert_eq!(BinaryJSON::parse(nested).unwrap().to_string(), nested);
+        let dense = "\0日\u{2029}€\u{2028}".repeat(19);
+        assert_eq!(
+            json_marshal_string_to(&dense),
+            format!("\"{}\"", r"\u0000日\u2029€\u2028".repeat(19))
+        );
+        let mixed = r#"{"€\u2029": ["\u2028日\n", "€₨"]}"#;
+        for doc in [mixed, "[]", "{}"] {
+            let value = BinaryJSON::parse(doc).unwrap();
+            assert_eq!(value.to_string(), doc);
+            assert_eq!(value.unquote().unwrap(), doc);
+            assert_eq!(value.unquoted_text().unwrap(), doc);
+        }
+        for width in [0, 14, 15, 80, 96, 110, 111] {
             let prefix = "x".repeat(width);
             let value = BinaryJSON::from_typed_value(&BinaryJSONValue::String(format!(
                 "{prefix}\u{2028}€\u{2029}\"\n"
@@ -5895,6 +6095,20 @@ mod tests {
                 format!(r#""{prefix}\u2028€\u2029\"\n""#)
             );
         }
+    }
+
+    #[test]
+    fn temporal_unquote_borrows_only_text_without_escapes() {
+        for input in ["12:34:56", r#""12:34:56""#] {
+            let value =
+                BinaryJSON::from_typed_value(&BinaryJSONValue::String(input.into())).unwrap();
+            assert!(matches!(
+                value.unquoted_text().unwrap(),
+                std::borrow::Cow::Borrowed("12:34:56")
+            ));
+        }
+        let value = BinaryJSON::parse(r#""\"12\\u003a34:56\"""#).unwrap();
+        assert_eq!(value.unquoted_text().unwrap(), "12:34:56");
     }
 
     #[test]
