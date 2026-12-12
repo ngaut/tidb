@@ -929,6 +929,56 @@ fn vectorized_math_overflow_leaves_go_partial_results() {
     }
 }
 
+#[test]
+fn decimal_abs_keeps_go_word_layout_and_stops_at_the_first_error() {
+    use crate::eval_error_sql::EvalErrorSql;
+    use tidb_datatype::MyDecimal;
+
+    let field = FieldType::new(FieldTypeCode::NewDecimal);
+    let expression = crate::new_function::new_function_base(
+        &NoColumns,
+        "abs",
+        field.clone(),
+        vec![column(0, &field)],
+    )
+    .unwrap();
+    let negative = MyDecimal::from_string(b"-999999999.25").0;
+    let mut magnitude = negative.to_raw_bytes();
+    magnitude[0] = 18; // DecimalSub reserves an integer word for a possible carry.
+    magnitude[3] = 0;
+    magnitude.copy_within(4..12, 8);
+    magnitude[4..8].fill(0);
+    let mut positive = magnitude;
+    positive[36] = 29; // Go copies positive cells verbatim, including unused words.
+
+    for (text, code) in [
+        (format!("-.{}", "9".repeat(73)), 1265),
+        (format!("-{}", "9".repeat(81)), 1690),
+    ] {
+        let (limit, warning) = MyDecimal::from_string(text.as_bytes());
+        assert_eq!(warning, None);
+        let value = Datum::Decimal(Decimal::from_my_decimal(&limit));
+        let error = crate::math_fn::abs(&[value], &NoColumns).unwrap_err();
+        assert_eq!(error.to_sql_error().code, code);
+
+        let mut input = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 5);
+        input.append_my_decimal(0, &negative);
+        input.append_null(0);
+        input.append_my_decimal(0, &MyDecimal::from_raw_bytes(positive).unwrap());
+        input.append_my_decimal(0, &limit);
+        input.append_my_decimal(0, &negative);
+        let mut result = Column::default();
+        let error = eval_into(&expression, EvalType::Decimal, &NoColumns, &input, &mut result)
+            .unwrap_err();
+        assert_eq!(error.to_sql_error().code, code);
+        assert_eq!(result.get_my_decimal(0).to_raw_bytes(), magnitude);
+        assert!(result.is_null(1));
+        assert_eq!(result.get_my_decimal(2).to_raw_bytes(), positive);
+        assert_eq!(result.get_my_decimal(3).to_raw_bytes(), limit.to_raw_bytes());
+        assert_eq!(result.get_my_decimal(4).to_raw_bytes(), negative.to_raw_bytes());
+    }
+}
+
 /// Go `TestVectorizedBuiltinMathFunc`: nullable input columns for each math
 /// signature; the existing scalar tests pin the per-cell transcendental math.
 #[test]
@@ -1290,6 +1340,23 @@ fn vectorized_json_unquote_preserves_bytes_and_keeps_rows_before_an_error() {
         let scalar = expression.eval(&NoColumns, input.get_row(row)).unwrap();
         assert_eq!(scalar.as_raw_bytes(), Some(bytes));
     }
+    assert!(expression
+        .eval(&NoColumns, input.get_row(0))
+        .unwrap()
+        .is_null());
+    assert!(matches!(
+        expression.eval(&NoColumns, input.get_row(4)),
+        Err(EvalError::Json(crate::JsonError::InvalidText))
+    ));
+
+    // A retained result must survive reuse of the underlying chunk.
+    input.reset();
+    let wide = vec![b'x'; Column::MIN_RETAINED_CELL_BYTES];
+    input.append_bytes(0, &wide);
+    let result = expression.eval(&NoColumns, input.get_row(0)).unwrap();
+    input.reset();
+    input.append_bytes(0, b"replacement");
+    assert_eq!(result.as_raw_bytes(), Some(wide.as_slice()));
 }
 
 #[test]
@@ -3688,4 +3755,55 @@ fn cast_json_as_duration_vector_kernel_names_the_type_in_lowercase() {
     let row = Warnings(Default::default());
     assert_eq!(expression.eval(&row, input.get_row(0)).unwrap(), Datum::Null);
     assert_eq!(messages(&row), ["Truncated incorrect TIME value: '[1]'"]);
+}
+
+#[test]
+fn cast_temporal_json_column_preserves_native_precision_and_unquotes_text() {
+    use tidb_datatype::{BinaryJSON, CoreTime, MySqlDuration, Time, TimeType};
+    let json = FieldType::new(FieldTypeCode::Json);
+    let cast = |code| {
+        crate::builtin_cast::build_cast_function_with_check(
+            &crate::builtin::ColumnsBuildContext(&NoColumns),
+            column(0, &json),
+            FieldType::new(code).with_decimal(0),
+            false,
+            false,
+        )
+        .unwrap()
+    };
+    let duration = cast(FieldTypeCode::Duration);
+    let date = cast(FieldTypeCode::Date);
+    let dt = cast(FieldTypeCode::Datetime);
+    let time = Time::new(
+        CoreTime::from_date(2024, 2, 29, 12, 34, 56, 678900),
+        TimeType::DateTime,
+        6,
+    )
+    .unwrap();
+    let mut input = Chunk::new_chunk_with_capacity(&[json], 4);
+    for value in [
+        Datum::Json(BinaryJSON::from_time(time)),
+        Datum::Json(BinaryJSON::from_duration(MySqlDuration::from_raw_parts(
+            123456789000,
+            6,
+        ))),
+        Datum::Json(BinaryJSON::parse(r#""\"\\u00312:34:56\"""#).unwrap()),
+        Datum::Null,
+    ] {
+        input.append_datum(0, &value);
+    }
+    for (expr, row, expected) in [
+        (&date, 0, "2024-02-29"),
+        (&dt, 0, "2024-02-29 12:34:56"),
+        (&duration, 0, "12:34:56"),
+        (&duration, 1, "00:02:03.456789"),
+        (&duration, 2, "12:34:56"),
+    ] {
+        let result = expr.eval(&NoColumns, input.get_row(row)).unwrap();
+        assert_eq!(result.sql_string().unwrap(), expected);
+    }
+    assert_eq!(
+        duration.eval(&NoColumns, input.get_row(3)).unwrap(),
+        Datum::Null
+    );
 }

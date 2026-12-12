@@ -207,6 +207,28 @@ fn test_marshal_my_decimal() {
     }
 }
 
+#[test]
+fn hash_key_and_zero_check_use_every_stored_fraction_digit() {
+    // Division can display fewer places than the stored fraction. Put a
+    // single nonzero digit at every offset, including both sides of each
+    // eight-byte scan and the maximum encodable hash scale.
+    let mut digits = [b'0'; 81];
+    let zero = Decimal::from_test_parts(false, std::str::from_utf8(&digits).unwrap(), 2, 81);
+    assert!(zero.is_zero());
+    assert_eq!(zero.to_hash_key(), Decimal::from_int(0).to_hash_key());
+    for offset in 0..digits.len() {
+        digits[offset] = b'7';
+        let text = std::str::from_utf8(&digits).unwrap();
+        let hidden = Decimal::from_test_parts(false, text, 2, 81);
+        let canonical = Decimal::from_literal(&format!(".{}", &text[..=offset]));
+        assert!(!hidden.is_zero());
+        assert_eq!(hidden.precision_and_frac(), (81, 81));
+        assert_eq!(hidden.hash_key_size(), canonical.hash_key_size());
+        assert_eq!(hidden.to_hash_key(), canonical.to_hash_key());
+        digits[offset] = b'0';
+    }
+}
+
 /// Complete equivalence groups from source `TestToHashKey`, including the
 /// `ToHashKey` prefix versus `ToBin(PrecisionAndFrac)` relation.
 #[test]
@@ -527,6 +549,70 @@ fn division_keeps_word_precision_beyond_display_scale() {
     assert_eq!(avg.to_string(), "1.21428571350000");
 }
 
+#[test]
+fn wide_division_keeps_the_last_word_near_a_quotient_boundary() {
+    // Go DecimalDiv with div_precision_increment = 4. The rounded
+    // display alone hides an error of one in the last stored word.
+    for (a, b, stored) in [
+        (
+            "123456789012345678901234567890123456789",
+            "123456789012345678901234567890123456790",
+            "0.999999999",
+        ),
+        (
+            "12345678901234567890.123456789",
+            "12345678901234567890.123456790",
+            "0.999999999999999999999999999",
+        ),
+        (
+            "444444444444444444444444444444444444443",
+            "555555555555555555555555555555555555555",
+            "0.799999999",
+        ),
+        (
+            "99999999999999999999999999999999999999999999999999",
+            "1000000000000000000000000000000",
+            "99999999999999999999.999999999",
+        ),
+    ] {
+        let (quotient, warning) = Decimal::parse_mysql(a)
+            .0
+            .div_mysql_with_warning(&Decimal::parse_mysql(b).0, 4)
+            .unwrap();
+        assert_eq!(warning, None);
+        assert_eq!(quotient.storage_string(), stored);
+    }
+}
+
+#[test]
+fn wide_mod_preserves_sign_and_borrows_across_words() {
+    // Go DecimalMod, including divisors wider than a machine integer.
+    for (a, b, expected) in [
+        (
+            "-876543210987654321098765432109876543210",
+            "300000000000000000000000000000000000001",
+            "-276543210987654321098765432109876543208",
+        ),
+        (
+            "876543210987654321098765432109876543210987654321098",
+            "300000000000000000000000000000000000000000000001",
+            "243210987654321098765432109876543210987654318177",
+        ),
+        (
+            "99999999999999999999999999999999999999999999999999",
+            "1000000000000000000000000000000",
+            "999999999999999999999999999999",
+        ),
+    ] {
+        let (a, b) = (Decimal::parse_mysql(a).0, Decimal::parse_mysql(b).0);
+        assert_eq!(a.rem_mysql(&b).unwrap().storage_string(), expected);
+        let stamped = b.clone().with_declared_shape(65, 0);
+        let rem = stamped.rem_mysql(&a).unwrap();
+        assert_eq!(rem, b);
+        assert_eq!(rem.declared_shape(), None);
+    }
+}
+
 /// `TestRoundWithTruncate` and DECIMAL column coercion both rely on
 /// half-away-from-zero rounding before the precision range check.
 #[test]
@@ -775,6 +861,26 @@ fn decimal_write_bin_preserves_prefix_and_warning() {
         Err(DecimalCodecError::BadNumber)
     );
     assert_eq!(&actual[6..], payload);
+}
+
+#[test]
+fn write_bin_warns_when_extending_a_four_byte_fraction_to_a_full_word() {
+    use crate::DecimalCodecWarning::Truncated;
+    for (text, precision, scale, bytes, warning) in [
+        (".1234567", 9, 9, "875bccbc", Some(Truncated)),
+        ("-987.12345678", 10, 9, "78f8a432f3", Some(Truncated)),
+        (".1234567", 10, 10, "875bccbc00", None),
+    ] {
+        let (packed, err) = MyDecimal::from_string(text.as_bytes());
+        assert_eq!(err, None);
+        let (value_bytes, value_warning) = Decimal::from_my_decimal(&packed)
+            .to_bin(precision, scale)
+            .unwrap();
+        assert_eq!((to_hex(&value_bytes).as_str(), value_warning), (bytes, warning));
+        let mut buf = Vec::new();
+        assert_eq!(packed.write_bin(precision, scale, &mut buf).unwrap(), warning);
+        assert_eq!(to_hex(&buf), bytes);
+    }
 }
 
 #[test]
@@ -1171,18 +1277,24 @@ fn decimal_round_ceiling_uses_one_digit_for_non_word_aligned_scale() {
     );
 }
 
-/// The fixed-word `MyDecimal::round` path must inspect every discarded digit
-/// for `ModeCeiling`, not only the first digit after the requested scale.  Go's
-/// source marks this branch as a TODO; keeping the complete remainder here
-/// avoids silently losing a non-zero tail such as `1.0001 -> 1.001`.
+/// Go checks just the next digit between word boundaries and all
+/// discarded words at a boundary.
 #[test]
 fn test_my_decimal_round_ceiling_checks_the_discarded_tail() {
-    for (input, expected) in [("1.0001", "1.001"), ("-1.0001", "-1.001")] {
+    for (input, scale, expected) in [
+        ("1.0001", 3, "1.001"),
+        ("-1.0001", 3, "-1.001"),
+        ("1.0001", 1, "1.0"),
+        ("-0.00001", 2, "0.00"),
+        ("1.000000000001", 9, "1.000000001"),
+        ("-.00001", 0, "-1"),
+        ("999999999999999999.5", 0, "1000000000000000000"),
+    ] {
         let (decimal, error) = MyDecimal::from_string(input.as_bytes());
         assert!(error.is_none(), "{input} parses");
         let mut rounded = MyDecimal::default();
         assert_eq!(
-            decimal.round(&mut rounded, 3, RoundMode::Ceiling),
+            decimal.round(&mut rounded, scale, RoundMode::Ceiling),
             None,
             "{input} rounds without a warning"
         );
@@ -1191,7 +1303,28 @@ fn test_my_decimal_round_ceiling_checks_the_discarded_tail() {
             expected,
             "{input}"
         );
+        let mut in_place = decimal;
+        assert_eq!(in_place.round_in_place(scale, RoundMode::Ceiling), None);
+        assert_eq!(in_place.to_string_bytes(), expected.as_bytes());
     }
+}
+
+#[test]
+fn my_decimal_round_limits_scale_before_word_padding() {
+    let (src, _) = MyDecimal::from_string(b"-12.345");
+    let mut out = MyDecimal::default();
+    assert_eq!(
+        src.round(&mut out, i32::MAX, RoundMode::Truncate),
+        Some(crate::mydecimal::DecimalError::Truncated)
+    );
+    // One integer word leaves eight fractional words.
+    assert_eq!(out.digits_frac(), 72);
+    assert_eq!(
+        out.to_string_bytes(),
+        format!("-12.345{}", "0".repeat(69)).as_bytes()
+    );
+    assert_eq!(out.round_in_place(i32::MIN, RoundMode::HalfUp), None);
+    assert_eq!(out, MyDecimal::default());
 }
 
 /// Exact TiDB `TestMulMyDecimal`, including the fixed nine-word buffer's
@@ -1260,6 +1393,119 @@ fn decimal_mul_overflow_preserves_negative_zero() {
     assert_eq!(warning, Some(DecimalCodecWarning::Overflow));
     assert_eq!(value.to_string(), "-0");
     assert!(value.is_negative());
+
+    // DecimalMul counts the original integer widths, including zero words.
+    let left = Decimal::parse_mysql(&format!("{}1", "0".repeat(49))).0;
+    let right = Decimal::parse_mysql(&format!("-{}1", "0".repeat(31))).0;
+    let (value, warning) = left.mul_mysql(&right);
+    assert_eq!(warning, Some(DecimalCodecWarning::Overflow));
+    assert_eq!(value.storage_string(), "-0");
+}
+
+#[test]
+fn decimal_mul_truncated_zero_keeps_go_storage_and_display_scales() {
+    let wide = Decimal::parse_mysql(&"1".repeat(72)).0;
+    let tiny = Decimal::parse_mysql("0.0000000000000000001").0;
+    let display = "0.0000000000000000000";
+    for (a, b, stored) in [
+        (&wide, &tiny, 0),
+        (&tiny, &wide, 0),
+        (&wide.negate(), &tiny, 19),
+    ] {
+        let (product, warning) = a.mul_mysql(b);
+        assert_eq!(warning, Some(DecimalCodecWarning::Truncated));
+        assert_eq!(product.storage_scale(), stored);
+        assert_eq!(product.to_string(), display);
+        assert_eq!(product.to_f64(), 0.0);
+        let packed = product.to_my_decimal().unwrap();
+        assert_eq!(packed.digits_frac() as u32, stored);
+        assert_eq!(packed.to_result_string_bytes(), display.as_bytes());
+        assert_eq!(Decimal::from_my_decimal(&packed).storage_scale(), stored);
+    }
+}
+
+#[test]
+fn decimal_mul_reserves_integer_words_before_truncating() {
+    // DecimalMul retains all nine integer words in a 73-digit product.
+    let n = Decimal::parse_mysql(&"8".repeat(73)).0;
+    let (wide, warning) = n.mul_mysql(&Decimal::from_literal("1"));
+    assert_eq!(warning, None);
+    let (_, warning) = wide.mul_mysql(&Decimal::from_literal("100000"));
+    assert_eq!(warning, Some(DecimalCodecWarning::Overflow));
+
+    let wide = Decimal::parse_mysql(&format!("1{}", "0".repeat(71))).0;
+    let other = Decimal::parse_mysql("0.1234567891234567891").0;
+    let (product, warning) = other.mul_mysql(&wide);
+    assert_eq!(warning, Some(DecimalCodecWarning::Truncated));
+    let stored = format!("123456789{}", "0".repeat(62));
+    assert_eq!(product.storage_string(), stored);
+    assert_eq!(product.scale(), 19);
+    assert_eq!(product.to_string(), format!("{stored}.000000000"));
+}
+
+#[test]
+fn decimal_display_handles_full_and_oversized_coefficients() {
+    for width in [81, 82, 162] {
+        for text in [format!("-0.{}", "1".repeat(width)), "9".repeat(width)] {
+            let value = Decimal::from_literal(&text);
+            assert_eq!(value.to_string(), text);
+            assert_eq!(value.storage_string(), text);
+        }
+    }
+}
+
+#[test]
+fn decimal_mul_keeps_guard_digit_until_display() {
+    let n = Decimal::parse_mysql(".9999999999999995").0;
+    let (product, warning) = n.mul_mysql(&n);
+    assert_eq!(warning, None);
+    assert_eq!(
+        product.storage_string(),
+        "0.9999999999999990000000000000002"
+    );
+    assert_eq!(product.to_string(), "0.999999999999999000000000000000");
+    // Lower digits in the fourth fraction word can become visible later.
+    let chunk = product.to_chunk_my_decimal().unwrap();
+    assert_eq!(chunk.digits_frac(), 31);
+    let mut oversized = product.mysql_json_value();
+    oversized["DigitsInt"] = 81.into();
+    assert!(Decimal::from_mysql_json_value(&oversized).is_err());
+    for value in [
+        product.clone(),
+        Decimal::from_my_decimal(&chunk),
+        Decimal::from_mysql_json_value(&product.mysql_json_value()).unwrap(),
+    ] {
+        let (sum, warning) = value.add_mysql(&Decimal::from_literal("100000"));
+        assert_eq!(warning, None);
+        assert_eq!(
+            sum.storage_string(),
+            "100000.9999999999999990000000000000002"
+        );
+        let (scaled, warning) = value.mul_mysql(&Decimal::from_literal("100000"));
+        assert_eq!(warning, None);
+        assert_eq!(scaled.to_string(), "99999.999999999900000000000000025000");
+    }
+}
+
+#[test]
+fn decimal_mul_carries_across_inline_and_wide_groups() {
+    for (a, b) in [
+        (9, 9),
+        (18, 18),
+        (27, 27),
+        (36, 36),
+        (40, 40),
+        (50, 30),
+        (60, 21),
+        (69, 12),
+        (72, 9),
+    ] {
+        let left = Decimal::from_literal(&"9".repeat(a));
+        let right = Decimal::from_literal(&format!("-{}", "9".repeat(b)));
+        let exact = left.mul(&right);
+        assert_eq!(left.mul_mysql(&right), (exact.clone(), None));
+        assert_eq!(right.mul_mysql(&left), (exact, None));
+    }
 }
 
 /// Exact source `TestShiftMyDecimal`, including the temporary two-word buffer
@@ -1376,7 +1622,7 @@ fn test_shift_my_decimal() {
         ),
     ] {
         let decimal = Decimal::from_signed_literal(input);
-        let (shifted, actual_warning) = decimal.shift_mysql_with_word_limit(shift, 2);
+        let (shifted, actual_warning) = decimal.shift_mysql_with_word_limit(shift, 2, false);
         assert_eq!(actual_warning, warning, "{input} shift {shift}");
         assert_eq!(shifted.to_string(), output, "{input} shift {shift}");
     }
@@ -1551,12 +1797,7 @@ fn add_overflow_uses_go_leading_word_heuristic() {
     assert_eq!(actual.to_string(), format!("-999999998{}", "9".repeat(72)));
 }
 
-/// Operands with different storage scales stay on the integer fast path.
-/// Go's `doAdd`/`doSub` align fractional word counts before adding; the
-/// Rust fast path aligns by an exact power-of-ten scale-up, the same
-/// zero-padding the digit-string path performs. Without it `1 - l_discount`
-/// (a scale-0 integer against a DECIMAL(15,2) column) went through the
-/// string path with several heap allocations per row.
+/// Short results with different operand scales fit inline.
 #[test]
 fn add_and_sub_align_storage_scales_on_the_fast_path() {
     let cases = [
@@ -1582,12 +1823,61 @@ fn add_and_sub_align_storage_scales_on_the_fast_path() {
             "short results must not carry a heap-spilled coefficient: {left} {right}"
         );
     }
-    // A coefficient that does not fit the integer path falls through to the
-    // digit-string path and still produces the exact result.
+    // Wider coefficients use the same carry rules.
     let wide = Decimal::from_literal(&format!("{}.5", "9".repeat(40)));
     let (actual, warning) = wide.add_mysql(&Decimal::from_literal("0.25"));
     assert_eq!(warning, None);
     assert_eq!(actual.to_string(), format!("{}.75", "9".repeat(40)));
+}
+
+#[test]
+fn decimal_arithmetic_discards_fraction_words_before_borrowing() {
+    let whole = Decimal::from_literal(&format!("1{}", "0".repeat(80)));
+    let fraction = Decimal::from_literal("0.1");
+    for (value, warning) in [
+        whole.sub_mysql(&fraction),
+        whole.add_mysql(&fraction.negate()),
+    ] {
+        assert_eq!(warning, Some(DecimalCodecWarning::Truncated));
+        assert_eq!(value, whole);
+    }
+
+    // doAdd reserves a word for a possible carry even if the sum fits.
+    let full = Decimal::from_literal(&format!("999999999.{}", "0".repeat(72)));
+    let (sum, warning) = full.add_mysql(&fraction);
+    assert_eq!(warning, Some(DecimalCodecWarning::Truncated));
+    assert_eq!(sum.scale(), 63);
+
+    // FromString counts leading zero words when reserving room for addition.
+    let padded = MyDecimal::from_string(b"0000000001").0;
+    let fraction = Decimal::from_literal(&format!(".{}", "1".repeat(72)));
+    let (sum, warning) = Decimal::from_my_decimal(&padded).add_mysql(&fraction);
+    assert_eq!(warning, Some(DecimalCodecWarning::Truncated));
+    assert_eq!(sum.to_string(), format!("1.{}", "1".repeat(63)));
+
+    let negative_zero = Decimal::from_bin(&[0x7f], 2, 2).unwrap().0;
+    assert!(
+        negative_zero
+            .sub_mysql(&Decimal::from_int(0))
+            .0
+            .is_negative()
+    );
+    assert!(!negative_zero.sub_mysql(&negative_zero).0.is_negative());
+}
+
+#[test]
+fn decimal_carry_and_borrow_across_digit_blocks() {
+    let one = Decimal::from_int(1);
+    for width in [7, 8, 9, 15, 16, 17, 31, 32, 33, 72, 80, 121] {
+        let lower = Decimal::from_literal(&"9".repeat(width));
+        let upper = Decimal::from_literal(&format!("1{}", "0".repeat(width)));
+        assert_eq!(lower.add(&one), upper);
+        assert_eq!(upper.sub_mysql(&lower), (one.clone(), None));
+        if width <= 80 {
+            assert_eq!(lower.add_mysql(&one), (upper.clone(), None));
+            assert_eq!(upper.sub_mysql(&one), (lower, None));
+        }
+    }
 }
 
 /// Complete source `TestSubMyDecimal` row set.
@@ -1854,6 +2144,24 @@ fn test_to_float() {
 }
 
 #[test]
+fn parquet_decimal_word_limit_applies_to_restored_scale() {
+    // Shift leaves 73 integer digits. Go's Round cannot add even a zero
+    // fractional digit since the integer already uses all nine words.
+    let ten = num_bigint::BigUint::from(10u8);
+    let (value, warning) = Decimal::from_parquet_array(&mut ten.pow(73).to_bytes_be(), 1);
+    assert_eq!(warning, Some(DecimalCodecWarning::Truncated));
+    assert_eq!(value.storage_string(), ten.pow(72).to_string());
+
+    let (_, warning) = Decimal::from_parquet_array(&mut ten.pow(81).to_bytes_be(), 0);
+    assert_eq!(warning, Some(DecimalCodecWarning::Overflow));
+
+    let mut bytes = i128::MIN.to_be_bytes();
+    let (value, warning) = Decimal::from_parquet_array(&mut bytes, 2);
+    assert_eq!(warning, None);
+    assert_eq!(value.to_string(), "-1701411834604692317316873037158841057.28");
+}
+
+#[test]
 fn source_from_parquet_array_two_complement_and_scale() {
     let mut positive = [0x04, 0xd2];
     let (decimal, warning) = Decimal::from_parquet_array(&mut positive, 2);
@@ -2106,6 +2414,15 @@ fn from_bin_preserves_a_non_canonical_negative_zero_like_go() {
         std::cmp::Ordering::Less,
     );
     assert_eq!(value.to_bin(2, 2).unwrap().0, [0x7f]);
+    let cell = value.to_chunk_my_decimal().unwrap();
+    assert!(cell.is_negative());
+    let value = Decimal::from_my_decimal(&cell).with_declared_shape(2, 2);
+    assert_eq!(value.negate().to_string(), "-0.00");
+    assert_eq!(value.negate().storage_string(), "-0.00");
+    assert_eq!(value.negate().declared_shape(), None);
+    assert_eq!(value.abs().to_string(), "0.00");
+    assert_eq!(value.abs().declared_shape(), None);
+    assert_eq!(value.declared_shape(), Some((2, 2)));
 }
 
 /// Go's `MyDecimal.FromBin` zeroes the receiver but still reports the fixed
@@ -2230,7 +2547,7 @@ fn ord_cmp_matches_the_pad_reference_across_shapes() {
     let mut rng = Lcg(0x5EED_1234_ABCD_0001);
     // A mix of hand shapes and generated ones: hidden division precision
     // (storage_scale > scale), excess leading zeros, single-digit zeros,
-    // and long coefficients past the inline SmallVec capacity.
+    // and long coefficients past the inline capacity.
     let mut cases: Vec<(bool, String, u32, u32)> = vec![
         (false, "0".to_owned(), 0, 0),
         (false, "0".to_owned(), 2, 2),
@@ -2346,4 +2663,96 @@ fn decimal_round_to_i64_accepts_negative_limit() {
         assert!(error.is_none());
         assert_eq!(value.round_to_i64(), expected, "{text}");
     }
+}
+
+#[test]
+fn shift_carry_across_first_digit_matches_mysql_word_layout() {
+    let zeros = format!("0.{}", "0".repeat(81));
+    for (input, sign) in [(".95", ""), ("-.95", "-")] {
+        let (shifted, warning) = Decimal::from_signed_literal(input).shift_mysql(-80);
+        assert_eq!(warning, Some(DecimalCodecWarning::Truncated));
+        assert_eq!(shifted.to_string(), format!("{sign}{zeros}"));
+
+        let (parsed, warning) = Decimal::parse_mysql(&format!("{input}e-80"));
+        assert_eq!(warning, Some(DecimalParseError::Truncated));
+        assert_eq!(parsed.to_string(), zeros);
+    }
+}
+
+#[test]
+fn shift_carry_preserves_integer_word_before_fraction() {
+    for (input, last) in [(".99999999999999994", '1'), ("0.99999999999999994", '0')] {
+        let expected = format!("0.{}{last}", "0".repeat(80));
+        let (shifted, warning) = Decimal::from_literal(input).shift_mysql(-72);
+        assert_eq!(warning, Some(DecimalCodecWarning::Truncated));
+        assert_eq!(shifted.to_string(), expected);
+        let (parsed, warning) = Decimal::parse_mysql(&format!("{input}e-72"));
+        assert_eq!(warning, Some(DecimalParseError::Truncated));
+        assert_eq!(parsed.to_string(), expected);
+    }
+}
+
+#[test]
+fn shift_checks_word_capacity_before_padding() {
+    let d = Decimal::from_int(9);
+    assert_eq!(
+        d.shift_mysql(i32::MAX),
+        (d.clone(), Some(DecimalCodecWarning::Overflow))
+    );
+    assert_eq!(
+        d.shift_mysql(i32::MIN),
+        (Decimal::from_int(0), Some(DecimalCodecWarning::Truncated))
+    );
+}
+
+#[test]
+fn rounding_hidden_digits_resets_column_shape_and_normalizes_zero() {
+    let value = Decimal::from_test_parts(true, "000995", 2, 6).with_declared_shape(20, 2);
+    let rounded = value.round_to_scale(3);
+    assert_eq!(rounded.coefficient_digits(), "001");
+    assert!(rounded.is_negative());
+    assert_eq!((rounded.scale(), rounded.storage_scale()), (3, 3));
+    assert_eq!(rounded.declared_shape(), None);
+
+    let truncated = value.truncate_to_scale(3);
+    assert_eq!(truncated.coefficient_digits(), "000");
+    assert!(!truncated.is_negative());
+    assert_eq!((truncated.scale(), truncated.storage_scale()), (3, 3));
+    assert_eq!(truncated.declared_shape(), None);
+}
+
+#[test]
+fn decimal_round_ceiling_at_minimum_scale_returns_zero() {
+    let rounded = Decimal::from_literal("-12.34").round_ceiling_to_scale(i32::MIN);
+    assert_eq!(rounded.to_string(), "0");
+    assert_eq!(rounded.storage_scale(), 0);
+}
+
+#[test]
+fn to_float_rounds_hidden_fraction_like_go() {
+    for (numerator, denominator, scale, expected) in [
+        (-1, 100_000_000, 4, -0.0_f64),
+        (135_045, 1_000, 2, 135.04),
+        (135_045, -1_000, 2, -135.04),
+        (-1, 1_000_000_000_000_i64, 10, 0.0),
+    ] {
+        let quotient = Decimal::from_int(numerator)
+            .true_div(&Decimal::from_int(denominator), scale)
+            .unwrap();
+        assert_eq!(quotient.to_f64().to_bits(), expected.to_bits());
+        let packed = quotient.to_my_decimal().unwrap();
+        assert_eq!(packed.to_float64().0.to_bits(), expected.to_bits());
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn to_float_fuses_go_fractional_word_on_arm64() {
+    let quotient = Decimal::from_int(1_305_383_085)
+        .true_div(&Decimal::from_int(1_000_000_000), 8)
+        .unwrap();
+    let bits = 1.30538309_f64.to_bits();
+    assert_eq!(quotient.to_f64().to_bits(), bits);
+    let packed = quotient.to_my_decimal().unwrap();
+    assert_eq!(packed.to_float64().0.to_bits(), bits);
 }

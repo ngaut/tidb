@@ -253,7 +253,7 @@ pub fn get_collate_id_by_name_for_partition(name: &str) -> i32 {
 
 /// Go `GetCollateNameByIDForPartition`.
 pub fn get_collate_name_by_id_for_partition(id: i32) -> String {
-    tidb_datatype::collation_id_to_name(tidb_datatype::restore_collation_id_if_needed(id))
+    tidb_datatype::proto_to_collation(id)
 }
 
 /// Go `IndexJoinRuntimeProp`: the lookup facts carried from an index-join
@@ -610,9 +610,9 @@ pub fn explain_column_list(ctx: &dyn tidb_exprctx::Columns, columns: &[MppPartit
         .iter()
         .map(|column| {
             let collate = if tidb_datatype::new_collation_enabled() {
-                get_collate_name_by_id_for_partition(column.collate_id)
+                tidb_datatype::proto_to_collation_name(column.collate_id)
             } else {
-                "N/A".to_owned()
+                std::borrow::Cow::Borrowed("N/A")
             };
             // Go `col.Col.ExplainInfo(ctx)`.
             let name = tidb_expr::explain::physical_expression_text_with_columns(

@@ -16,7 +16,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::num::NonZeroUsize;
 
+use smol_str::SmolStr;
 use tidb_datatype::{FieldName, QualifiedColumnName};
 use tidb_mysql::errors::{errcode, FormatArg, SqlError};
 
@@ -56,11 +58,12 @@ impl std::error::Error for NonUniqueFieldName {}
 /// any number of redundant matches retain the first redundant index; a later
 /// non-redundant match replaces it; and two non-redundant matches produce
 /// `ErrNonUniq` even when redundant matches appeared between them.
+#[inline]
 pub fn find_field_name(
     names: &[FieldName],
     column: &QualifiedColumnName,
 ) -> Result<Option<usize>, NonUniqueFieldName> {
-    find_field_name_in(names, column, 0..names.len())
+    find_field_name_in::<false>(names, column, 0..names.len())
 }
 
 /// Go `findFieldName`: [`find_field_name`] over `positions`, every position
@@ -68,7 +71,8 @@ pub fn find_field_name(
 /// visit the matching positions in the same ascending order, and the full
 /// scan skips exactly the positions the index leaves out on the column
 /// name, so both return the same result.
-fn find_field_name_in(
+#[inline]
+fn find_field_name_in<const INDEXED: bool>(
     names: &[FieldName],
     column: &QualifiedColumnName,
     positions: impl Iterator<Item = usize>,
@@ -78,10 +82,8 @@ fn find_field_name_in(
     for candidate_index in positions {
         let name = &names[candidate_index];
         if name.not_explicit_usable
-            || name.names.column.lower != column.column.lower
-            || (!column.database.lower.is_empty()
-                && column.database.lower != name.names.database.lower)
-            || (!column.table.lower.is_empty() && column.table.lower != name.names.table.lower)
+            || (!INDEXED && !check_column::<false>(&name.names.column.lower, &column.column.lower))
+            || !name.matches_column(column)
         {
             continue;
         }
@@ -112,9 +114,10 @@ pub struct FieldNameIndex {
     address: usize,
     len: usize,
     /// Go `first`: each lower-case column name's first position.
-    first: HashMap<String, usize>,
+    first: HashMap<SmolStr, usize>,
     /// Go `next`: the next position after `i` with the same column name.
-    next: Vec<Option<usize>>,
+    /// Every successor is greater than its predecessor, so zero is unused.
+    next: Vec<Option<NonZeroUsize>>,
 }
 
 impl FieldNameIndex {
@@ -122,14 +125,15 @@ impl FieldNameIndex {
     /// unchanged; [`Self::covers`] checks that it still applies.
     #[must_use]
     pub fn new(names: &[FieldName]) -> Self {
-        let mut first: HashMap<String, usize> = HashMap::with_capacity(names.len());
+        let mut first = HashMap::with_capacity(names.len());
         let mut next = vec![None; names.len()];
         // Walk backwards so that first ends up holding the lowest position of
         // each name and next links the positions in ascending order.
         for (i, name) in names.iter().enumerate().rev() {
-            let column = &name.names.column.lower;
-            next[i] = first.get(column).copied();
-            first.insert(column.clone(), i);
+            let column = name.names.column.lower.as_str();
+            next[i] = first
+                .insert(SmolStr::new(column), i)
+                .and_then(NonZeroUsize::new);
         }
         Self {
             address: names.as_ptr() as usize,
@@ -152,7 +156,7 @@ impl FieldNameIndex {
         let mut cursor = self.first.get(lower_column).copied();
         std::iter::from_fn(move || {
             let current = cursor?;
-            cursor = self.next[current];
+            cursor = self.next[current].map(NonZeroUsize::get);
             Some(current)
         })
     }
@@ -165,15 +169,50 @@ impl FieldNameIndex {
         column: &QualifiedColumnName,
     ) -> Result<Option<usize>, NonUniqueFieldName> {
         debug_assert_eq!(names.len(), self.len, "a FieldNameIndex answers only for the slice it indexed");
-        find_field_name_in(names, column, self.positions(&column.column.lower))
+        find_field_name_in::<true>(names, column, self.positions(&column.column.lower))
+    }
+}
+
+// The scan can reject a candidate on sampled bytes because matches_column
+// still checks the entire key. The first-position lookup needs a complete
+// comparison. Overlapping fixed-size blocks cover aliases up to 64 bytes.
+#[inline(always)]
+fn check_column<const COMPLETE: bool>(a: &str, b: &str) -> bool {
+    #[inline]
+    fn ends<const N: usize>(a: &[u8], b: &[u8]) -> bool {
+        a.last_chunk::<N>() == b.last_chunk::<N>() && a.first_chunk::<N>() == b.first_chunk::<N>()
+    }
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    match a.len() {
+        0..=3 if !COMPLETE => a.last() == b.last(),
+        0 => true,
+        1 => a[0] == b[0],
+        2..=3 => ends::<2>(a, b),
+        4..=7 => ends::<4>(a, b),
+        8..=16 => ends::<8>(a, b),
+        17..=32 if COMPLETE => ends::<16>(a, b),
+        33..=64 if COMPLETE => ends::<32>(a, b),
+        n => {
+            ends::<8>(a, b)
+                && if COMPLETE {
+                    a == b
+                } else {
+                    let i = n / 2 - 4;
+                    a[i..].first_chunk::<8>() == b[i..].first_chunk::<8>()
+                }
+        }
     }
 }
 
 /// Go's `FindFieldNameIdxByColName`: first exact normalized-name match.
+#[inline]
 pub fn find_field_name_idx_by_col_name(names: &[FieldName], column: &str) -> Option<usize> {
     names
         .iter()
-        .position(|name| name.names.column.lower == column)
+        .position(|name| check_column::<true>(&name.names.column.lower, column))
 }
 
 #[cfg(test)]
@@ -362,5 +401,24 @@ mod tests {
         ];
         assert_eq!(find_field_name_idx_by_col_name(&names, "cola"), Some(0));
         assert_eq!(find_field_name_idx_by_col_name(&names, "missing"), None);
+    }
+
+    #[test]
+    fn field_name_index_preserves_long_aliases_and_duplicate_order() {
+        let alias = "a".repeat(64);
+        let mut other = alias.clone();
+        other.replace_range(32..33, "b");
+        let mut names = [
+            field_name("", "", &alias),
+            field_name("", "", &other),
+            field_name("", "", &alias),
+        ];
+        names[0].redundant = true;
+        let index = FieldNameIndex::new(&names);
+        let column = qualified_column("", "", &alias);
+        assert!(index.positions(&alias).eq([0, 2]));
+        assert_eq!(find_field_name_idx_by_col_name(&names, &other), Some(1));
+        assert_eq!(find_field_name(&names, &column).unwrap(), Some(2));
+        assert_eq!(index.find_field_name(&names, &column).unwrap(), Some(2));
     }
 }

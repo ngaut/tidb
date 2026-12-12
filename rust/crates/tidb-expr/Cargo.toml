@@ -72,6 +72,7 @@ chrono = { workspace = true }
 chrono-tz = { workspace = true }
 jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
 regex = { workspace = true }
+smol_str = { version = "0.3.7", default-features = false }
 md-5 = { workspace = true }
 sha1 = "0.11"
 sha2 = "0.11"

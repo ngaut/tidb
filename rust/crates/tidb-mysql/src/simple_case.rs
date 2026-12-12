@@ -554,29 +554,51 @@ fn map_string<const CASE: u8, const RAW_ESCAPES: bool>(value: &str) -> Cow<'_, s
 }
 
 fn map_non_ascii<const CASE: u8, const RAW_ESCAPES: bool>(value: &str) -> Cow<'_, str> {
-    let Some((start, _)) = value.char_indices().find(|&(_, character)| {
-        (RAW_ESCAPES && character as u32 >= RAW_BYTE_ESCAPE_BASE + 0x80)
-            || map_character(character, CASE) != character
-    }) else {
-        return Cow::Borrowed(value);
+    let mut chars = value.chars();
+    let start = loop {
+        let remaining = chars.as_str();
+        let Some(character) = chars.next() else {
+            return Cow::Borrowed(value);
+        };
+        if RAW_ESCAPES && character as u32 >= FIRST_RAW_BYTE_ESCAPE {
+            // The UTF-8 encoding of a literal reserved scalar starts with F4.
+            if character == '\u{10fff4}'
+                && decode_escaped_rune(character, &mut chars) as u32 >= FIRST_RAW_BYTE_ESCAPE
+            {
+                continue;
+            }
+            break value.len() - remaining.len();
+        }
+        if map_character(character, CASE) != character {
+            break value.len() - remaining.len();
+        }
     };
     let (mut output, start) = map_two_byte_prefix::<CASE>(value, start).unwrap_or_else(|| {
         let mut output = String::with_capacity(value.len());
         output.push_str(&value[..start]);
         (output, start)
     });
-    let mut raw = Vec::new();
-    for character in value[start..].chars() {
-        if RAW_ESCAPES && character as u32 >= RAW_BYTE_ESCAPE_BASE + 0x80 {
-            raw.push((character as u32 - RAW_BYTE_ESCAPE_BASE) as u8);
-            continue;
-        }
-        if !raw.is_empty() {
-            push_raw_bytes(&mut output, &mut raw);
+    let mut chars = value[start..].chars();
+    while let Some(mut character) = chars.next() {
+        if RAW_ESCAPES && character as u32 >= FIRST_RAW_BYTE_ESCAPE {
+            let tail = chars.as_str();
+            let decoded = decode_escaped_rune(character, &mut chars);
+            if decoded == char::REPLACEMENT_CHARACTER {
+                output.push(char::REPLACEMENT_CHARACTER);
+                continue;
+            }
+            if decoded as u32 >= FIRST_RAW_BYTE_ESCAPE {
+                // Literal scalars in the reserved range must remain escaped.
+                output.push(character);
+                output.push_str(&tail[..tail.len() - chars.as_str().len()]);
+                continue;
+            }
+            // A multibyte client can escape every high byte, including a
+            // valid UTF-8 sequence. Go maps the decoded rune in that case.
+            character = decoded;
         }
         output.push(map_character(character, CASE));
     }
-    push_raw_bytes(&mut output, &mut raw);
     Cow::Owned(output)
 }
 
@@ -611,25 +633,6 @@ fn map_two_byte_prefix<const CASE: u8>(value: &str, start: usize) -> Option<(Str
 /// of valid UTF-8) in is `U+10FF00 + b`, for `b` in `0x80..=0xFF`.
 const RAW_BYTE_ESCAPE_BASE: u32 = 0x10FF00;
 
-/// Go `strings.Map` over the bytes a run of raw-byte escapes stands for: a
-/// byte that is not part of valid UTF-8 reads as `utf8.RuneError` and is
-/// written as U+FFFD; a valid character (only one in the escape range is
-/// ever escaped) has no case mapping and stays escaped.
-fn push_raw_bytes(output: &mut String, raw: &mut Vec<u8>) {
-    for chunk in raw.utf8_chunks() {
-        for byte in chunk.valid().bytes() {
-            output.push(
-                char::from_u32(RAW_BYTE_ESCAPE_BASE + u32::from(byte))
-                    .expect("the raw-byte escapes are Unicode scalars"),
-            );
-        }
-        for _ in chunk.invalid() {
-            output.push(char::REPLACEMENT_CHARACTER);
-        }
-    }
-    raw.clear();
-}
-
 const PAGE_COUNT: usize = (CASE_RANGES[CASE_RANGES.len() - 1].hi as usize >> 8) + 1;
 
 // Each page contains the CaseRanges that intersect its 256 code points.
@@ -656,6 +659,7 @@ const fn case_pages() -> [[u16; 2]; PAGE_COUNT] {
     result
 }
 
+#[inline]
 fn map_character(character: char, case: u8) -> char {
     // Go unicode.ToUpper/ToLower keeps ASCII cheap inside mixed UTF-8 too.
     if character.is_ascii() {
@@ -728,16 +732,45 @@ const fn map_in_page(codepoint: u32, case: u8, low: u16, high: u16) -> u32 {
 /// Go `strings.ToLower(left) == strings.ToLower(right)`: the comparison two
 /// `ast.CIStr.L`s (or a `CIStr.L` and a lowered written name) make. Unlike
 /// [`equal_fold`], `İ` names `i` and `ſ` does not name `s`.
+#[inline]
 pub fn lowercase_equal(left: &str, right: &str) -> bool {
     compare_case(left, right, |left, right| {
         map_character(left, LOWER_CASE) == map_character(right, LOWER_CASE)
     })
 }
 
+// Go unicode.SimpleFold visits special cycles before the ordinary
+// lower/upper pair. Precompute folds for one- and two-byte UTF-8.
+static SIMPLE_FOLD: [char; 0x800] = {
+    let mut table = [' '; 0x800];
+    let mut i = 0;
+    while i < table.len() {
+        let [lo, hi] = CASE_PAGES[i >> 8];
+        let lower = map_in_page(i as u32, LOWER_CASE, lo, hi);
+        let next = if lower == i as u32 {
+            map_in_page(i as u32, UPPER_CASE, lo, hi)
+        } else {
+            lower
+        };
+        table[i] = char::from_u32(next).unwrap();
+        i += 1;
+    }
+    i = 0;
+    while i < CASE_ORBIT.len() && CASE_ORBIT[i].from < 0x800 {
+        table[CASE_ORBIT[i].from as usize] = char::from_u32(CASE_ORBIT[i].to).unwrap();
+        i += 1;
+    }
+    table
+};
+
 /// Go `unicode.SimpleFold`: the next rune after `character` in its
 /// simple-fold orbit, wrapping around to the smallest.
+#[inline]
 pub fn simple_fold(character: char) -> char {
     let codepoint = character as u32;
+    if let Some(&folded) = SIMPLE_FOLD.get(codepoint as usize) {
+        return folded;
+    }
     if let Ok(index) = CASE_ORBIT.binary_search_by_key(&codepoint, |pair| pair.from) {
         return char::from_u32(CASE_ORBIT[index].to).expect("Go caseOrbit holds Unicode scalars");
     }
@@ -790,6 +823,7 @@ pub fn equal_fold_key(value: &str) -> Cow<'_, str> {
 /// Go `strings.EqualFold`: equality under Unicode simple folding, which is
 /// not `ToLower` equality (`ſ` folds with `s`, `İ` folds with nothing). A
 /// byte that is not part of valid UTF-8 reads as `utf8.RuneError`.
+#[inline]
 pub fn equal_fold(left: &str, right: &str) -> bool {
     compare_case(left, right, |left, right| {
         let (small, large) = if left < right {
@@ -810,11 +844,37 @@ pub fn equal_fold(left: &str, right: &str) -> bool {
     })
 }
 
+#[inline]
 fn compare_case(left: &str, right: &str, compare: impl Fn(char, char) -> bool) -> bool {
+    // ASCII bytes at either end are complete runes, even when the
+    // interior contains escaped bytes or folds that change UTF-8 width.
+    let (Some(&l), Some(&r)) = (left.as_bytes().first(), right.as_bytes().first()) else {
+        return left.len() == right.len();
+    };
+    if (l | r).is_ascii() {
+        if !l.eq_ignore_ascii_case(&r) {
+            return false;
+        }
+        if left.len() == 1 || right.len() == 1 {
+            return left.len() == right.len();
+        }
+    }
+    let last_l = left.as_bytes()[left.len() - 1];
+    let last_r = right.as_bytes()[right.len() - 1];
+    if (last_l | last_r).is_ascii() && !last_l.eq_ignore_ascii_case(&last_r) {
+        return false;
+    }
+    if left.len() < 64 && right.len() < 64 && left.is_ascii() && right.is_ascii() {
+        return left.eq_ignore_ascii_case(right);
+    }
+    compare_case_body(left, right, compare)
+}
+
+fn compare_case_body(left: &str, right: &str, compare: impl Fn(char, char) -> bool) -> bool {
     // As in Go EqualFold, compare the ASCII prefix without decoding the suffix.
     let mut prefix = 0;
-    let (left_blocks, _) = left.as_bytes().as_chunks::<128>();
-    let (right_blocks, _) = right.as_bytes().as_chunks::<128>();
+    let (left_blocks, _) = left.as_bytes().as_chunks::<64>();
+    let (right_blocks, _) = right.as_bytes().as_chunks::<64>();
     for (left, right) in left_blocks.iter().zip(right_blocks) {
         if !left[0].eq_ignore_ascii_case(&right[0]) || !left.is_ascii() || !right.is_ascii() {
             break;
@@ -841,7 +901,19 @@ fn compare_case(left: &str, right: &str, compare: impl Fn(char, char) -> bool) -
         return true;
     }
 
-    let (mut left, mut right) = (left.chars(), right.chars());
+    // Skip equal blocks of a common Unicode prefix. Resume before a
+    // complete, shared character that cannot be a UTF-8 continuation.
+    // One Go rune can occupy as many as four escape characters.
+    let (a, _) = left.as_bytes().as_chunks::<32>();
+    let (b, _) = right.as_bytes().as_chunks::<32>();
+    let common = a.iter().zip(b).take_while(|(a, b)| a == b).count() * 32;
+    let start = left[..left.floor_char_boundary(common)]
+        .char_indices()
+        .rev()
+        .take(4)
+        .find(|(_, c)| !('\u{10ff80}'..='\u{10ffbf}').contains(c))
+        .map_or(0, |(i, _)| i);
+    let (mut left, mut right) = (left[start..].chars(), right[start..].chars());
     loop {
         // An identifier can return to ASCII after a Unicode character.
         // Resume the block comparison without cutting through a Go rune.
@@ -871,38 +943,51 @@ const FIRST_RAW_BYTE_ESCAPE: u32 = RAW_BYTE_ESCAPE_BASE + 0x80;
 
 /// Decode the bytes represented by the carrier string, with Go's one-byte
 /// advance on malformed UTF-8.
+#[inline(always)]
 fn next_go_rune(chars: &mut std::str::Chars<'_>) -> Option<char> {
     let character = chars.next()?;
     if (character as u32) < FIRST_RAW_BYTE_ESCAPE {
         return Some(character);
     }
-    Some(decode_escaped_rune(character, chars))
+    if !(0xc2..=0xf4).contains(&(character as u32 - RAW_BYTE_ESCAPE_BASE)) {
+        return Some(char::REPLACEMENT_CHARACTER);
+    }
+    Some(next_escaped_rune(character, chars))
 }
 
+// Keep the decoder out of the usual UTF-8 comparison loop.
 #[cold]
+fn next_escaped_rune(first: char, chars: &mut std::str::Chars<'_>) -> char {
+    decode_escaped_rune(first, chars)
+}
+
+#[inline]
 fn decode_escaped_rune(first: char, chars: &mut std::str::Chars<'_>) -> char {
+    // A continuation byte 80..BF is represented by U+10FF80..U+10FFBF.
+    // Its UTF-8 encoding is F4 8F BE followed by the byte itself.
     let first = (first as u32 - RAW_BYTE_ESCAPE_BASE) as u8;
-    let width = match first {
-        0xc2..=0xdf => 2,
-        0xe0..=0xef => 3,
-        0xf0..=0xf4 => 4,
+    let (count, mask, min) = match first {
+        0xc2..=0xdf => (1, 0x1f, 0x80),
+        0xe0..=0xef => (2, 0x0f, 0x800),
+        0xf0..=0xf4 => (3, 0x07, 0x10000),
         _ => return char::REPLACEMENT_CHARACTER,
     };
-    let mut bytes = [first, 0, 0, 0];
-    let mut rest = chars.clone();
-    for byte in &mut bytes[1..width] {
-        match rest.next() {
-            Some(character) if character as u32 >= FIRST_RAW_BYTE_ESCAPE => {
-                *byte = (character as u32 - RAW_BYTE_ESCAPE_BASE) as u8;
-            }
-            _ => return char::REPLACEMENT_CHARACTER,
+    let tail = chars.as_str();
+    let mut rest = tail.as_bytes();
+    let mut code = u32::from(first & mask);
+    for _ in 0..count {
+        let [0xf4, 0x8f, 0xbe, byte, next @ ..] = rest else {
+            return char::REPLACEMENT_CHARACTER;
+        };
+        code = (code << 6) | u32::from(byte & 0x3f);
+        rest = next;
+    }
+    // Reject overlong encodings, surrogates and out-of-range values.
+    if code >= min {
+        if let Some(rune) = char::from_u32(code) {
+            *chars = tail[count * 4..].chars();
+            return rune;
         }
     }
-    match std::str::from_utf8(&bytes[..width]) {
-        Ok(rune) => {
-            *chars = rest;
-            rune.chars().next().expect("decoded one rune")
-        }
-        Err(_) => char::REPLACEMENT_CHARACTER,
-    }
+    char::REPLACEMENT_CHARACTER
 }

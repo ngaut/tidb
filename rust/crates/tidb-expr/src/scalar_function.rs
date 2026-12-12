@@ -1346,8 +1346,30 @@ impl ScalarFunction {
     /// point of Go's `Eval` and not an afterthought.
     #[inline]
     pub fn eval(&self, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
-        use tidb_proto::tipb::ScalarFuncSig::{JsonContainsPathSig, JsonExtractSig, JsonLengthSig};
+        use tidb_proto::tipb::ScalarFuncSig::{
+            CastJsonAsDuration, CastJsonAsTime, CastStringAsDuration, JsonContainsPathSig,
+            JsonExtractSig, JsonLengthSig, JsonUnquoteSig,
+        };
         let signature = self.pb_code();
+        if matches!(
+            signature,
+            CastJsonAsDuration | CastJsonAsTime | CastStringAsDuration
+        ) {
+            if let ([arg], Some(target)) = (&self.args[..], self.get_static_type()) {
+                if let Some(result) =
+                    crate::cast::cast_temporal_column(signature, arg, row, target, ctx)
+                {
+                    return result;
+                }
+            }
+        }
+        if signature == JsonUnquoteSig
+            && self
+                .get_static_type()
+                .is_none_or(|ft| ft.eval_type() == EvalType::String)
+        {
+            return crate::builtin_ext::json::json_unquote_row(&self.args, ctx, row);
+        }
         if signature == JsonExtractSig {
             let Some(value) = crate::builtin_ext::json::json_extract_row(
                 &self.args, ctx, row, &self.extra.get_or_init().json_path_cache,

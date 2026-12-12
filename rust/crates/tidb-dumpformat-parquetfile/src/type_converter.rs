@@ -159,12 +159,34 @@ fn set_time_as_duration(val: i64, unit: TimeUnit, loc: &SessionTimeZone, adjuste
 }
 
 /// Go `setParquetDecimalFromInt64`.
+#[inline(always)]
 fn decimal_from_int64(unscaled: i64, scale: i32) -> Result<Datum, String> {
-    let (shifted, warning) = Decimal::from_int(unscaled).shift_mysql(-scale);
-    if warning.is_some() {
-        return Err("parquet decimal value out of range".to_owned());
+    if unscaled == 0 && scale <= 0 {
+        return Ok(Datum::Decimal(Decimal::from_int(0)));
     }
-    Ok(Datum::Decimal(shifted.truncate_to_scale(scale)))
+    if scale == 0 {
+        return Ok(Datum::Decimal(Decimal::from_int(unscaled)));
+    }
+    if (1..=81).contains(&scale) {
+        // The coefficient has at most 19 digits. Applying a nonnegative
+        // scale directly gives the same digits as Go's Shift and Round.
+        return Ok(Datum::Decimal(Decimal::from_scaled_i128(
+            i128::from(unscaled),
+            scale as u32,
+        )));
+    }
+    if (-19..0).contains(&scale) {
+        // Even i64::MIN times 10^19 fits in i128.
+        let coefficient = i128::from(unscaled) * i128::from(10u64.pow((-scale) as u32));
+        return Ok(Datum::Decimal(Decimal::from_scaled_i128(coefficient, 0)));
+    }
+    if scale < 0 {
+        let (shifted, warning) = Decimal::from_int(unscaled).shift_mysql(scale.saturating_neg());
+        if warning.is_none() {
+            return Ok(Datum::Decimal(shifted));
+        }
+    }
+    Err("parquet decimal value out of range".to_owned())
 }
 
 /// Go `setDatumFromDecimalByte`.
@@ -172,20 +194,32 @@ fn decimal_from_bytes(val: &[u8], scale: i32) -> Result<Datum, String> {
     if val.is_empty() {
         return Err("invalid parquet decimal byte array".to_owned());
     }
-    let negative = val[0] & 0x80 != 0;
+    let pad = if val[0] & 0x80 != 0 { 0xff } else { 0 };
     let mut start = 0;
-    while start < val.len() {
-        if (negative && val[start] != 0xff) || (!negative && val[start] != 0x00) {
-            break;
+    if val.len() > 8 {
+        while val[start..].first_chunk::<8>() == Some(&[pad; 8]) {
+            start += 8;
         }
-        start += 1;
+        while val.get(start) == Some(&pad) {
+            start += 1;
+        }
     }
     let start = start.saturating_sub(1);
-    let mut val = val[start..].to_vec();
+    let val = &val[start..];
     if val.len() >= MAXIMUM_DECIMAL_BYTES || scale > 81 {
-        return Ok(Datum::new_string_datum(get_string_from_parquet_byte(&mut val, scale)));
+        return Ok(Datum::new_string_datum(get_string_from_parquet_byte(val, scale)));
     }
-    let (dec, warning) = Decimal::from_parquet_array(&mut val, scale);
+    if val.len() <= 8 {
+        let mut coefficient = i64::from(val[0] as i8);
+        for &byte in &val[1..] {
+            coefficient = (coefficient << 8) | i64::from(byte);
+        }
+        return decimal_from_int64(coefficient, scale);
+    }
+    let mut buf = [0; MAXIMUM_DECIMAL_BYTES - 1];
+    let raw = &mut buf[..val.len()];
+    raw.copy_from_slice(val);
+    let (dec, warning) = Decimal::from_parquet_array(raw, scale);
     if warning.is_some() {
         return Err("parquet decimal value out of range".to_owned());
     }
@@ -194,64 +228,26 @@ fn decimal_from_bytes(val: &[u8], scale: i32) -> Result<Datum, String> {
 
 /// Go `getStringFromParquetByte`: a decimal too wide for `MyDecimal`, as
 /// text.
-pub(crate) fn get_string_from_parquet_byte(raw: &mut [u8], scale: i32) -> Vec<u8> {
-    const BASE: u64 = 1_000_000_000;
-    const BASE_DIGITS: usize = 9;
-    let scale = usize::try_from(scale).unwrap_or(0);
-    let negative = raw[0] & 0x80 != 0;
-    if negative {
-        for b in raw.iter_mut() {
-            *b = !*b;
-        }
-        for i in (0..raw.len()).rev() {
-            raw[i] = raw[i].wrapping_add(1);
-            if raw[i] != 0 {
-                break;
+fn get_string_from_parquet_byte(raw: &[u8], scale: i32) -> Vec<u8> {
+    let value = num_bigint::BigInt::from_signed_bytes_be(raw);
+    let mut digits = value.to_str_radix(10).into_bytes();
+    let scale = scale.max(0) as usize;
+    if scale != 0 {
+        let sign = usize::from(digits[0] == b'-');
+        if scale < digits.len() - sign {
+            digits.insert(digits.len() - scale, b'.');
+        } else {
+            let mut out = vec![b'0'; sign + 2 + scale];
+            if sign != 0 {
+                out[0] = b'-';
             }
+            out[sign + 1] = b'.';
+            let offset = out.len() - (digits.len() - sign);
+            out[offset..].copy_from_slice(&digits[sign..]);
+            return out;
         }
     }
-    let mut s = Vec::with_capacity(64);
-    let mut n_digits = 0;
-    let mut start = 0;
-    let end = raw.len();
-    while start < end && raw[start] == 0 {
-        start += 1;
-    }
-    while start < end {
-        let mut rem: u64 = 0;
-        for i in start..end {
-            let v = (rem << 8) | u64::from(raw[i]);
-            let q = v / BASE;
-            rem = v % BASE;
-            raw[i] = q as u8;
-            if q == 0 && i == start {
-                start += 1;
-            }
-        }
-        for _ in 0..BASE_DIGITS {
-            s.push(b'0' + (rem % 10) as u8);
-            n_digits += 1;
-            rem /= 10;
-            if n_digits == scale {
-                s.push(b'.');
-            }
-            if start == end && rem == 0 {
-                break;
-            }
-        }
-    }
-    while n_digits < scale + 1 {
-        s.push(b'0');
-        n_digits += 1;
-        if n_digits == scale {
-            s.push(b'.');
-        }
-    }
-    if negative {
-        s.push(b'-');
-    }
-    s.reverse();
-    s
+    digits
 }
 
 /// Go `arrow.Date32(val).ToTime()` then the date datum.
@@ -372,6 +368,25 @@ pub(crate) fn fixed_len_byte_array_datum(col: &ParquetColumnType, val: &[u8]) ->
 mod tests {
     use super::*;
 
+    #[test]
+    fn parquet_decimal_capacity_and_sign_extension() {
+        // Go's bounded Round rejects scale 82 even if Shift discarded zeros.
+        assert!(decimal_from_int64(0, 82).is_err());
+        assert!(decimal_from_int64(-10, 82).is_err());
+        let Datum::Decimal(value) = decimal_from_bytes(&[0xff; 33], 2).unwrap() else {
+            panic!("sign extension should not force a string");
+        };
+        assert_eq!(value.to_string(), "-0.01");
+
+        // The leading zero is required to keep 2^255 positive.
+        let mut raw = [0u8; 33];
+        raw[1] = 0x80;
+        let Datum::String(value) = decimal_from_bytes(&raw, 2).unwrap() else {
+            panic!("33 significant bytes should produce a string");
+        };
+        assert_eq!(value.bytes(), b"578960446186580977117854925043439539266349923328202820197287920039565648199.68");
+    }
+
     /// Go `TestBinaryToDecimalStr`.
     #[test]
     fn test_binary_to_decimal_str() {
@@ -381,8 +396,7 @@ mod tests {
             (vec![0x00, 0x7b], 3, "0.123"),
             (vec![0x30, 0x39], 2, "123.45"),
         ] {
-            let mut b = bytes.clone();
-            assert_eq!(String::from_utf8(get_string_from_parquet_byte(&mut b, scale)).unwrap(), want, "{bytes:?}");
+            assert_eq!(String::from_utf8(get_string_from_parquet_byte(&bytes, scale)).unwrap(), want, "{bytes:?}");
         }
     }
 }

@@ -108,7 +108,7 @@ fn encode_hex(dst: &mut [u8], bytes: &[u8], first_letter: u8) {
 }
 
 const INVALID: u8 = 255;
-const DIGITS: [u8; 256] = {
+pub(super) const DIGITS: [u8; 256] = {
     let mut digits = [INVALID; 256];
     let mut i = 0;
     while i < 16 {

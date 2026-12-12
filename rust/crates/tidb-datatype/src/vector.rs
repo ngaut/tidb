@@ -55,7 +55,6 @@ impl std::error::Error for VectorError {}
 /// Validated constructors reject nonfinite values. Wire reads retain
 /// little-endian storage and preserve arbitrary `f32` bits. Borrowing a
 /// native slice of an unaligned vector aligns the bytes on demand.
-#[derive(Clone)]
 pub struct VectorFloat32 {
     elements: VectorElements,
 }
@@ -313,6 +312,23 @@ impl PartialEq for VectorFloat32 {
     }
 }
 
+impl Clone for VectorFloat32 {
+    #[inline]
+    fn clone(&self) -> Self {
+        if let VectorElements::Owned(values) = &self.elements {
+            if values.is_empty() {
+                return Self::from_elements(Vec::new());
+            }
+            if values.len() <= INLINE_VECTOR_ELEMENTS {
+                return Self::from_inline(values);
+            }
+        }
+        Self {
+            elements: self.elements.clone(),
+        }
+    }
+}
+
 impl fmt::Debug for VectorFloat32 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -325,11 +341,18 @@ impl fmt::Debug for VectorFloat32 {
 impl fmt::Display for VectorFloat32 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let values = self.as_view().0;
-        if values.len() <= 4 {
+        if values.len() == 0 {
+            return formatter.write_str("[]");
+        }
+        if values.len() <= 16 {
             // Allow a sign, a decimal point, leading zeros and up to nine
             // significant digits. Send small vectors to the sink in one call.
-            let mut bytes = [0; 4 * 57 + 2];
-            let mut staging = VectorTextBuffer(&mut bytes);
+            let bytes: &mut [u8] = if values.len() <= 4 {
+                &mut [0; 4 * 57 + 2]
+            } else {
+                &mut [0; 16 * 57 + 2]
+            };
+            let mut staging = VectorTextBuffer(bytes);
             values.write_text(&mut staging)?;
             let remaining = staging.0.len();
             let len = bytes.len() - remaining;
@@ -386,6 +409,17 @@ impl VectorFloat32 {
     /// Creates a zero-filled vector of the given dimension.
     pub fn init(dimensions: usize) -> Self {
         Self::from_elements(vec![0.0; dimensions])
+    }
+
+    fn from_inline(elements: &[f32]) -> Self {
+        let mut values = [0.0; INLINE_VECTOR_ELEMENTS];
+        values[..elements.len()].copy_from_slice(elements);
+        Self {
+            elements: VectorElements::Inline {
+                values,
+                len: elements.len() as u8,
+            },
+        }
     }
 
     fn from_elements(elements: Vec<f32>) -> Self {
@@ -512,22 +546,7 @@ impl VectorFloat32 {
 
     /// Returns the source log/EXPLAIN representation.
     pub fn truncated_string(&self) -> String {
-        const DISPLAY: usize = 5;
-        let dimensions = self.len();
-        let mut output = String::with_capacity(2 + dimensions.min(DISPLAY) * 8);
-        output.push('[');
-        self.as_view().0.prefix(DISPLAY).fold((), |(), value| {
-            if output.len() > 1 {
-                output.push(',');
-            }
-            write_f32_general_two_digits(value, &mut output);
-        });
-        if dimensions > DISPLAY {
-            use std::fmt::Write as _;
-            write!(output, ",({} more)...", dimensions - DISPLAY).expect("writing to a string");
-        }
-        output.push(']');
-        output
+        self.as_view().truncated_string()
     }
 
     /// Appends the exact little-endian source wire representation.
@@ -579,10 +598,6 @@ impl VectorFloat32 {
         self.as_view().compare(&other.as_view())
     }
 
-    fn check_identical_dims(&self, other: &Self) -> Result<(), VectorError> {
-        check_identical_dims(self.len(), other.len())
-    }
-
     /// Borrows the elements with their existing storage representation.
     #[inline]
     pub fn as_view(&self) -> VectorFloat32Ref<'_> {
@@ -601,6 +616,7 @@ impl VectorFloat32 {
     }
 
     /// Squared L2 distance with source float32 accumulation.
+    #[inline]
     pub fn l2_squared_distance(&self, other: &Self) -> Result<f64, VectorError> {
         self.as_view().l2_squared_distance(&other.as_view())
     }
@@ -631,6 +647,7 @@ impl VectorFloat32 {
     }
 
     /// L2 norm with the source's intentional float64 accumulation.
+    #[inline]
     pub fn l2_norm(&self) -> f64 {
         self.as_view().l2_norm()
     }
@@ -655,8 +672,30 @@ impl VectorFloat32 {
         other: &Self,
         operation: impl Fn(f32, f32) -> f32,
     ) -> Result<Self, VectorError> {
-        self.check_identical_dims(other)?;
-        let elements = self.as_view().0.map_pair(other.as_view().0, operation);
+        let left = self.as_view().0;
+        let right = other.as_view().0;
+        check_identical_dims(left.len(), right.len())?;
+        if left.len() <= INLINE_VECTOR_ELEMENTS {
+            let mut values = [0.0; INLINE_VECTOR_ELEMENTS];
+            let result = left.try_fold_pair(right, 0, |i, a, b| {
+                let value = operation(a, b);
+                if !value.is_finite() {
+                    return ControlFlow::Break(value);
+                }
+                values[i] = value;
+                ControlFlow::Continue(i + 1)
+            });
+            return match result {
+                ControlFlow::Continue(len) => Ok(Self {
+                    elements: VectorElements::Inline {
+                        values,
+                        len: len as u8,
+                    },
+                }),
+                ControlFlow::Break(value) => Err(nonfinite_result(value)),
+            };
+        }
+        let elements = left.map_pair(right, operation);
         // Reduce the finite check in batches, then report the first error in
         // input order when any result is nonfinite.
         if elements
@@ -664,14 +703,19 @@ impl VectorFloat32 {
             .fold(false, |bad, value| bad | !value.is_finite())
         {
             let value = elements.iter().find(|value| !value.is_finite()).unwrap();
-            return Err(VectorError::new(if value.is_infinite() {
-                "value out of range: overflow"
-            } else {
-                "value out of range: NaN"
-            }));
+            return Err(nonfinite_result(*value));
         }
         Ok(Self::from_elements(elements))
     }
+}
+
+#[cold]
+fn nonfinite_result(value: f32) -> VectorError {
+    VectorError::new(if value.is_infinite() {
+        "value out of range: overflow"
+    } else {
+        "value out of range: NaN"
+    })
 }
 
 /// A vector whose elements can borrow the serialized chunk cell for an operation.
@@ -923,6 +967,35 @@ impl<'a> VectorFloat32Ref<'a> {
         Ok(Self(VectorSlice::Wire(wire_vector_payload(bytes)?)))
     }
 
+    /// Returns the source log/EXPLAIN representation.
+    pub fn truncated_string(&self) -> String {
+        const DISPLAY: usize = 5;
+        let dimensions = self.0.len();
+        if dimensions == 0 {
+            return "[]".to_owned();
+        }
+        let capacity = if dimensions > DISPLAY {
+            64
+        } else {
+            2 + dimensions * 9
+        };
+        let mut output = String::with_capacity(capacity);
+        output.push('[');
+        self.0.prefix(DISPLAY).fold((), |(), value| {
+            if output.len() > 1 {
+                output.push(',');
+            }
+            write_f32_general_two_digits(value, &mut output);
+        });
+        if dimensions > DISPLAY {
+            output.push_str(",(");
+            output.push_str(itoa::Buffer::new().format(dimensions - DISPLAY));
+            output.push_str(" more)...");
+        }
+        output.push(']');
+        output
+    }
+
     /// Appends the same text as Go `VectorFloat32.String` to reusable storage.
     pub fn append_text(&self, output: &mut String) {
         self.0
@@ -1126,14 +1199,7 @@ fn parse_vector_text(text: &str) -> Result<VectorFloat32, VectorError> {
     if elements.spilled() {
         return Ok(VectorFloat32::from_elements(elements.into_vec()));
     }
-    let mut values = [0.0; INLINE_VECTOR_ELEMENTS];
-    values[..elements.len()].copy_from_slice(&elements);
-    Ok(VectorFloat32 {
-        elements: VectorElements::Inline {
-            values,
-            len: dimensions as u8,
-        },
-    })
+    Ok(VectorFloat32::from_inline(&elements))
 }
 
 #[inline]
@@ -1366,24 +1432,36 @@ fn write_f32_general_two_digits(value: f32, output: &mut String) {
         return;
     }
 
-    // Go chooses the notation after rounding to two significant digits.
-    let mut buffer = [0_u8; 16];
-    let used = {
-        use std::io::Write as _;
-        let mut remaining = &mut buffer[..];
-        write!(remaining, "{:.1e}", value.abs()).expect("f32 scientific notation fits");
-        16 - remaining.len()
+    // Estimate floor(log10(value)) from its binary exponent. For float32,
+    // 78913 / 2^18 gives the same floor as log10(2) over -149..=127.
+    // Widening first also normalizes subnormals. The estimate is at most
+    // one decade low, so the scaled significand lies in [10, 200).
+    const POW10: [f64; 47] = {
+        let mut powers = [1.0; 47];
+        let mut i = 1;
+        while i < powers.len() {
+            powers[i] = powers[i - 1] * 10.0;
+            i += 1;
+        }
+        powers
     };
-    let scientific = std::str::from_utf8(&buffer[..used]).expect("scientific notation is ASCII");
-    let (mantissa, exponent) = scientific
-        .split_once('e')
-        .expect("scientific format has exponent");
-    let exponent: i32 = exponent
-        .parse()
-        .expect("scientific format has a numeric exponent");
-    let digits = mantissa.as_bytes();
-    let first = char::from(digits[0]);
-    let second = char::from(digits[2]);
+    let magnitude = f64::from(value.abs());
+    let binary_exponent = (magnitude.to_bits() >> 52) as i32 - 1023;
+    let mut exponent = (binary_exponent * 78913) >> 18;
+    let scale = 1 - exponent;
+    let mut scaled = if scale >= 0 {
+        magnitude * POW10[scale as usize]
+    } else {
+        magnitude / POW10[-scale as usize]
+    };
+    // 99.5 rounds up to 100. Choose Go's notation after this carry.
+    if scaled >= 99.5 {
+        scaled /= 10.0;
+        exponent += 1;
+    }
+    let digits = scaled.round_ties_even() as u8;
+    let first = char::from(b'0' + digits / 10);
+    let second = char::from(b'0' + digits % 10);
     match exponent {
         -4..=-1 => {
             output.push_str(&"0.000"[..(1 - exponent) as usize]);
@@ -1403,8 +1481,10 @@ fn write_f32_general_two_digits(value: f32, output: &mut String) {
                 output.push(second);
             }
             if exponent != 0 {
-                use std::fmt::Write as _;
-                write!(output, "e{exponent:+03}").expect("writing to a string");
+                output.push_str(if exponent < 0 { "e-" } else { "e+" });
+                let magnitude = exponent.unsigned_abs() as u8;
+                output.push(char::from(b'0' + magnitude / 10));
+                output.push(char::from(b'0' + magnitude % 10));
             }
         }
     }

@@ -198,6 +198,22 @@ pub fn compile_pattern_inner(
     escape: u8,
 ) -> (Vec<char>, Vec<PatternType>) {
     let pattern = pattern.as_ref();
+    let escape_rune = char::from(escape);
+    match pattern {
+        [] => return (Vec::new(), Vec::new()),
+        [byte] => {
+            let unit = if byte.is_ascii() {
+                char::from(*byte)
+            } else {
+                char::REPLACEMENT_CHARACTER
+            };
+            return compile_one(unit, escape_rune);
+        }
+        &[a, b] if a.is_ascii() && b.is_ascii() => {
+            return compile_pair(char::from(a), char::from(b), escape_rune);
+        }
+        _ => {}
+    }
     if pattern.len() <= SHORT_PATTERN_BYTES {
         if pattern.is_ascii() {
             if memchr3(escape, b'_', b'%', pattern).is_none() {
@@ -206,10 +222,11 @@ pub fn compile_pattern_inner(
             }
             return compile_short_pattern(
                 pattern.iter().copied().map(char::from),
-                char::from(escape),
+                escape_rune,
+                pattern.len(),
             );
         }
-        return compile_short_pattern(go_chars(pattern), char::from(escape));
+        return compile_short_pattern(go_chars(pattern), escape_rune, pattern.len());
     }
     let mut weights = Vec::new();
     let mut types = Vec::new();
@@ -217,21 +234,73 @@ pub fn compile_pattern_inner(
     (weights, types)
 }
 
+#[inline]
+fn compile_one<T: Copy + PartialEq + From<u8>>(unit: T, escape: T) -> (Vec<T>, Vec<PatternType>) {
+    let kind = if unit == escape {
+        PatternType::Match
+    } else if unit == T::from(b'_') {
+        PatternType::One
+    } else if unit == T::from(b'%') {
+        PatternType::Any
+    } else {
+        PatternType::Match
+    };
+    (vec![unit], vec![kind])
+}
+
+#[inline]
+fn compile_pair<T: Copy + PartialEq + From<u8>>(
+    first: T,
+    second: T,
+    escape: T,
+) -> (Vec<T>, Vec<PatternType>) {
+    if first == escape {
+        (vec![second], vec![PatternType::Match])
+    } else {
+        compile_pattern_block::<2, _>([first, second].into_iter(), escape)
+    }
+}
+
 const SHORT_PATTERN_BYTES: usize = 32;
 
+#[inline]
 fn compile_short_pattern<T: Copy + PartialEq + From<u8>>(
     units: impl Iterator<Item = T>,
     escape: T,
+    input_bytes: usize,
 ) -> (Vec<T>, Vec<PatternType>) {
-    let mut weights = [T::from(0); SHORT_PATTERN_BYTES];
-    let mut types = [PatternType::Match; SHORT_PATTERN_BYTES];
+    match input_bytes {
+        0..=2 => compile_pattern_block::<2, _>(units, escape),
+        3..=4 => compile_pattern_block::<4, _>(units, escape),
+        5..=8 => compile_pattern_block::<8, _>(units, escape),
+        9..=16 => compile_pattern_block::<16, _>(units, escape),
+        _ => compile_pattern_block::<SHORT_PATTERN_BYTES, _>(units, escape),
+    }
+}
+
+#[inline(always)]
+fn compile_pattern_block<const N: usize, T: Copy + PartialEq + From<u8>>(
+    units: impl Iterator<Item = T>,
+    escape: T,
+) -> (Vec<T>, Vec<PatternType>) {
+    let mut weights = [T::from(0); N];
+    let mut types = [PatternType::Match; N];
     let mut length = 0;
     walk_pattern(units, escape, |weight, kind| {
         weights[length] = weight;
         types[length] = kind;
         length += 1;
     });
-    (weights[..length].to_vec(), types[..length].to_vec())
+    // Fixed-size copies avoid two variable-length copies on the short path.
+    if N <= 16 {
+        let mut weights = Vec::from(weights);
+        let mut types = Vec::from(types);
+        weights.truncate(length);
+        types.truncate(length);
+        (weights, types)
+    } else {
+        (weights[..length].to_vec(), types[..length].to_vec())
+    }
 }
 
 /// Compiles a Unicode wildcard pattern into reusable buffers.
@@ -298,6 +367,7 @@ fn compile_pattern_units<T: Copy + PartialEq + From<u8>>(
 
 /// A run of wildcards can emit its underscores immediately. Consecutive
 /// percent tokens collapse into one trailing percent for the run.
+#[inline(always)]
 fn walk_pattern<T: Copy + PartialEq + From<u8>>(
     mut units: impl Iterator<Item = T>,
     escape: T,
@@ -334,13 +404,19 @@ pub fn compile_pattern_binary(pattern: &[u8], escape: u8) -> (Vec<u8>, Vec<Patte
 }
 
 /// Handles escapes and wildcards in a binary pattern.
-#[inline]
+#[inline(always)]
 pub fn compile_pattern_inner_binary(pattern: &[u8], escape: u8) -> (Vec<u8>, Vec<PatternType>) {
-    if pattern.len() <= SHORT_PATTERN_BYTES {
-        if memchr3(escape, b'_', b'%', pattern).is_none() {
-            return (pattern.to_vec(), vec![PatternType::Match; pattern.len()]);
+    match pattern {
+        [] => return (Vec::new(), Vec::new()),
+        &[a] => return compile_one(a, escape),
+        &[a, b] => return compile_pair(a, b, escape),
+        bytes if bytes.len() <= SHORT_PATTERN_BYTES => {
+            if bytes.len() > 8 && memchr3(escape, b'_', b'%', bytes).is_none() {
+                return (bytes.to_vec(), vec![PatternType::Match; bytes.len()]);
+            }
+            return compile_short_pattern(bytes.iter().copied(), escape, bytes.len());
         }
-        return compile_short_pattern(pattern.iter().copied(), escape);
+        _ => {}
     }
     let mut weights = Vec::new();
     let mut types = Vec::new();
@@ -416,7 +492,16 @@ pub fn compile_like_to_regexp(pattern: impl AsRef<[u8]>, escape: u8) -> String {
 }
 
 /// Matches a binary string against a compiled binary wildcard pattern.
+#[inline]
 pub fn do_match_binary(input: &[u8], weights: &[u8], types: &[PatternType]) -> bool {
+    debug_assert_eq!(weights.len(), types.len());
+    match types {
+        [] => return input.is_empty(),
+        [PatternType::Match] => return input.len() == 1 && input[0] == weights[0],
+        [PatternType::One] => return input.len() == 1,
+        [PatternType::Any] => return true,
+        _ => {}
+    }
     do_match_units(input.iter().copied(), weights, types, |left, right| left == right)
 }
 
@@ -1087,6 +1172,29 @@ mod tests {
             assert_eq!(result.is_ok(), *valid, "input={input:?}");
             assert_eq!(result.unwrap_or_default(), *expected, "input={input:?}");
         }
+    }
+
+    #[test]
+    fn short_patterns_match_reusable_compilation_at_block_boundaries() {
+        let pattern = [b'%', b'_', b'%', b'%', b'!', b'_', 0xff, b'x'].repeat(5);
+        let (mut binary_weights, mut binary_types) = (Vec::new(), Vec::new());
+        let (mut unicode_weights, mut unicode_types) = (Vec::new(), Vec::new());
+        for &escape in &[b'!', b'%', b'_', 0xff] {
+            for len in 0..=33 {
+                let bytes = &pattern[..len];
+                compile_pattern_binary_into(bytes, escape, &mut binary_weights, &mut binary_types);
+                let (weights, types) = compile_pattern_binary(bytes, escape);
+                assert_eq!((&weights, &types), (&binary_weights, &binary_types));
+
+                compile_pattern_into(bytes, escape, &mut unicode_weights, &mut unicode_types);
+                let (weights, types) = compile_pattern(bytes, escape);
+                assert_eq!((&weights, &types), (&unicode_weights, &unicode_types));
+            }
+        }
+        assert_eq!(
+            compile_pattern([0xff], 0xff),
+            (vec![char::REPLACEMENT_CHARACTER], vec![PatternType::Match])
+        );
     }
 
     #[test]

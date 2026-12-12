@@ -7672,6 +7672,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "num-bigint",
  "parquet",
  "serde_json",
  "tidb-allocator-stats",
@@ -9620,6 +9621,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.1",
  "simdutf8",
+ "smol_str",
  "stacker",
  "tempfile",
  "tidb-allocator-stats",
@@ -17836,6 +17838,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "chrono-tz",
+ "foldhash 0.1.5",
  "memchr",
  "serde_json",
  "simdutf8",

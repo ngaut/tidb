@@ -176,28 +176,94 @@ impl JSONPathExpression {
     }
 }
 
+const DIGIT_PATHS: [&str; 10] = [
+    "$[0]", "$[1]", "$[2]", "$[3]", "$[4]", "$[5]", "$[6]", "$[7]", "$[8]", "$[9]",
+];
+
+fn short_path(leg: &JSONPathLeg) -> Option<&'static str> {
+    match leg {
+        JSONPathLeg::Key(key) if key == "*" => Some("$.*"),
+        JSONPathLeg::DoubleAsterisk => Some("$**"),
+        JSONPathLeg::Array(JSONPathArraySelection::Asterisk) => Some("$[*]"),
+        JSONPathLeg::Array(JSONPathArraySelection::Index(i @ 0..=9)) => {
+            Some(DIGIT_PATHS[*i as usize])
+        }
+        _ => None,
+    }
+}
+
 impl fmt::Display for JSONPathExpression {
+    #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("$")?;
-        for leg in self.legs() {
-            match leg {
-                JSONPathLeg::Key(key) => write_key_leg(f, key)?,
-                JSONPathLeg::Array(JSONPathArraySelection::Asterisk) => f.write_str("[*]")?,
-                JSONPathLeg::Array(JSONPathArraySelection::Index(index)) => {
-                    write_index_leg(f, *index)?;
+        let legs = self.legs();
+        match legs {
+            [] => return f.write_str("$"),
+            [leg] => {
+                if let Some(text) = short_path(leg) {
+                    return f.write_str(text);
                 }
-                JSONPathLeg::Array(JSONPathArraySelection::Range { start, end }) => {
-                    f.write_str("[")?;
-                    write_path_index(f, *start)?;
-                    f.write_str(" to ")?;
-                    write_path_index(f, *end)?;
-                    f.write_str("]")?;
+                if matches!(
+                    leg,
+                    JSONPathLeg::Key(_) | JSONPathLeg::Array(JSONPathArraySelection::Index(0..))
+                ) {
+                    f.write_str("$")?;
+                    return write_leg(leg, f);
                 }
-                JSONPathLeg::DoubleAsterisk => f.write_str("**")?,
+            }
+            [first, second] => {
+                if let Some(prefix) = short_path(first) {
+                    if let Some(suffix) = short_path(second) {
+                        f.write_str(prefix)?;
+                        return f.write_str(&suffix[1..]);
+                    }
+                }
+                if matches!(second, JSONPathLeg::Key(_)) {
+                    f.write_str("$")?;
+                    write_leg(first, f)?;
+                    return write_leg(second, f);
+                }
+            }
+            _ => {}
+        }
+        // Combine small writes, but avoid a second full copy of large keys.
+        let mut path = String::with_capacity(8 + legs.len().min(128) * 8);
+        path.push('$');
+        for leg in legs {
+            if matches!(leg, JSONPathLeg::Key(key) if key.len() > 256) {
+                f.write_str(&path)?;
+                path.clear();
+                write_leg(leg, f)?;
+            } else {
+                write_leg(leg, &mut path)?;
+                if path.len() >= 4096 {
+                    f.write_str(&path)?;
+                    path.clear();
+                }
             }
         }
-        Ok(())
+        f.write_str(&path)
     }
+}
+
+#[inline]
+fn write_leg(leg: &JSONPathLeg, f: &mut impl fmt::Write) -> fmt::Result {
+    match leg {
+        JSONPathLeg::Key(key) if key == "*" => f.write_str(".*")?,
+        JSONPathLeg::Key(key) => write_key_leg(f, key)?,
+        JSONPathLeg::Array(JSONPathArraySelection::Asterisk) => f.write_str("[*]")?,
+        JSONPathLeg::Array(JSONPathArraySelection::Index(index)) => {
+            write_index_leg(f, *index)?;
+        }
+        JSONPathLeg::Array(JSONPathArraySelection::Range { start, end }) => {
+            f.write_str("[")?;
+            write_path_index(f, *start)?;
+            f.write_str(" to ")?;
+            write_path_index(f, *end)?;
+            f.write_str("]")?;
+        }
+        JSONPathLeg::DoubleAsterisk => f.write_str("**")?,
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -530,18 +596,25 @@ impl Parser {
     }
 }
 
+#[inline]
 fn write_index_leg(output: &mut impl fmt::Write, index: i64) -> fmt::Result {
+    if (0..10).contains(&index) {
+        return output.write_str(&DIGIT_PATHS[index as usize][1..]);
+    }
     output.write_char('[')?;
     write_path_index(output, index)?;
     output.write_char(']')
 }
 
+#[inline]
 fn write_path_index(output: &mut impl fmt::Write, index: i64) -> fmt::Result {
-    if index < 0 {
-        write!(output, "last-{}", index.saturating_add(1).unsigned_abs())
+    let magnitude = if index < 0 {
+        output.write_str("last-")?;
+        (index + 1).unsigned_abs()
     } else {
-        write!(output, "{index}")
-    }
+        index as u64
+    };
+    output.write_str(itoa::Buffer::new().format(magnitude))
 }
 
 /// Go `isJSONPathWhiteSpace`: MySQL's `is_whitespace` in
@@ -797,6 +870,28 @@ mod tests {
             assert_eq!(expression.to_string(), expected);
             assert_eq!(expression.could_match_multiple_values(), multiple);
         }
+    }
+
+    #[test]
+    fn formats_indexes_and_wildcards_across_path_lengths() {
+        let p = parse_json_path_expr(r#"$."*"[*][last][3 to last-1]."a\tb""#).unwrap();
+        assert_eq!(p.to_string(), r#"$.*[*][last-0][3 to last-1]."a\tb""#);
+        let root = JSONPathExpression::default();
+        for i in 0..=10 {
+            let path = root.push_back_index(i);
+            assert_eq!(path.to_string(), format!("$[{i}]"));
+            assert_eq!(
+                path.push_back_index(-1).to_string(),
+                format!("$[{i}][last-0]")
+            );
+        }
+        let long = format!("${}.{}[1]", "[*]".repeat(1400), "a".repeat(257));
+        assert_eq!(parse_json_path_expr(&long).unwrap().to_string(), long);
+        let path = root.push_back_index(i64::MIN).push_back_index(i64::MAX);
+        assert_eq!(
+            path.to_string(),
+            "$[last-9223372036854775807][9223372036854775807]"
+        );
     }
 
     #[test]

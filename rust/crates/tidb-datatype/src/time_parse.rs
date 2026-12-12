@@ -118,7 +118,7 @@ const fn is_valid_separator(c: u8, prev_parts: usize) -> bool {
 /// fails downstream numeric parsing identically to Go's raw-byte string.
 #[must_use]
 pub fn parse_date_format(format: &str) -> Option<Vec<String>> {
-    let format = format.trim();
+    let format = trim_date_space(format);
     if !format.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         return None;
     }
@@ -130,12 +130,55 @@ pub fn parse_date_format(format: &str) -> Option<Vec<String>> {
     .then_some(parts)
 }
 
+/// Skip runs of padding while leaving the remaining whitespace policy
+/// to the caller (Unicode for calendar dates, ASCII for durations).
+#[inline]
+pub(crate) fn unpadded_range(bytes: &[u8]) -> Range<usize> {
+    let mut rest = crate::collation::trim_trailing_spaces(bytes);
+    let end = rest.len();
+    while let Some((head, tail)) = rest.split_first_chunk::<16>() {
+        if *head != [b' '; 16] {
+            break;
+        }
+        rest = tail;
+    }
+    end - rest.len()..end
+}
+
+#[inline]
+fn trim_date_space(input: &str) -> &str {
+    let bytes = input.as_bytes();
+    if bytes.is_empty()
+        || (bytes[0].is_ascii_graphic() && bytes[bytes.len() - 1].is_ascii_graphic())
+    {
+        return input;
+    }
+    // Only ASCII space bytes are removed, so both boundaries stay valid.
+    input[unpadded_range(bytes)].trim()
+}
+
 fn date_format_part(format: &str, part: Range<usize>) -> Cow<'_, str> {
     if let Some(field) = format.get(part.clone()) {
         Cow::Borrowed(field)
     } else {
         String::from_utf8_lossy(&format.as_bytes()[part])
     }
+}
+
+// Calendar fields are normally short. Use a fixed-width digit check for
+// long fields and fractional seconds without changing the delimiter rules.
+fn digit_prefix(mut bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    while let Some((chunk, rest)) = bytes.split_first_chunk::<16>() {
+        if !chunk
+            .iter()
+            .fold(true, |digits, b| digits & b.is_ascii_digit())
+        {
+            break;
+        }
+        bytes = rest;
+    }
+    len - bytes.len() + bytes.iter().take_while(|b| b.is_ascii_digit()).count()
 }
 
 fn visit_date_format_parts(format: &str, mut visit: impl FnMut(Range<usize>) -> bool) -> bool {
@@ -152,6 +195,9 @@ fn visit_date_format_parts(format: &str, mut visit: impl FnMut(Range<usize>) -> 
     while i + 1 < bytes.len() {
         if is_digit(bytes[i]) {
             i += 1;
+            if i - start == 8 {
+                i += digit_prefix(&bytes[i..]);
+            }
             continue;
         }
         if !is_valid_separator(bytes[i], prev_parts) || !visit(start..i) {
@@ -159,7 +205,11 @@ fn visit_date_format_parts(format: &str, mut visit: impl FnMut(Range<usize>) -> 
         }
         i += 1;
         while i < bytes.len() && is_valid_separator(bytes[i], prev_parts) {
+            let separator = bytes[i];
             i += 1;
+            while bytes[i..].starts_with(&[separator; 8]) {
+                i += 8;
+            }
         }
         start = i;
         prev_parts += 1;
@@ -171,28 +221,39 @@ fn with_uppercase_unit<T>(unit: &str, use_unit: impl FnOnce(&[u8]) -> T) -> T {
     // MINUTE_MICROSECOND and SECOND_MICROSECOND are the longest unit names.
     // Go uppercases one rune at a time. Each input rune takes up to four bytes.
     const MAX_UNIT_LEN: usize = b"MINUTE_MICROSECOND".len();
-    if unit.len() > 4 * MAX_UNIT_LEN {
+    if !(3..=4 * MAX_UNIT_LEN).contains(&unit.len()) {
         return use_unit(b"");
     }
     let bytes = unit.as_bytes();
     // Short units often arrive in uppercase from the SQL parser.
-    if bytes.len() <= 7
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii() && !byte.is_ascii_lowercase())
-    {
+    if bytes.len() <= 7 && bytes.iter().all(u8::is_ascii_uppercase) {
         return use_unit(bytes);
     }
-    if !bytes.is_ascii() {
-        return use_unit(tidb_mysql::to_uppercase(unit).as_bytes());
-    }
     let mut buffer = [0; MAX_UNIT_LEN];
+    if !bytes.is_ascii() {
+        return use_unit(unicode_unit(unit, &mut buffer));
+    }
     let Some(uppercase) = buffer.get_mut(..unit.len()) else {
         return use_unit(b"");
     };
     uppercase.copy_from_slice(bytes);
     uppercase.make_ascii_uppercase();
     use_unit(uppercase)
+}
+
+// A Go simple uppercase mapping can produce an ASCII unit letter from a
+// non-ASCII rune. Any remaining non-ASCII result rules out all unit names.
+fn unicode_unit<'a>(unit: &str, buffer: &'a mut [u8]) -> &'a [u8] {
+    let mut len = 0;
+    for ch in unit.chars() {
+        let upper = tidb_mysql::simple_case_char::<true>(ch);
+        if !upper.is_ascii() || len == buffer.len() {
+            return b"";
+        }
+        buffer[len] = upper as u8;
+        len += 1;
+    }
+    &buffer[..len]
 }
 
 /// Returns whether the interval unit contains a clock component.
@@ -253,7 +314,7 @@ pub fn is_microsecond_unit(unit: &str) -> bool {
 
 /// Returns whether the accepted literal shape can contain only a date.
 pub fn is_date_format(format: &str) -> bool {
-    let format = format.trim();
+    let format = trim_date_space(format);
     let mut count = 0;
     if !visit_date_format_parts(format, |_| {
         count += 1;
@@ -335,28 +396,51 @@ pub fn parse_time_from_year(year: i64) -> Result<Time, TimeError> {
     )
 }
 
+impl TimestampInterval {
+    /// Matches the uppercase units accepted by Go's TimestampDiff.
+    #[doc(hidden)]
+    #[inline]
+    pub fn from_uppercase(unit: &[u8]) -> Option<Self> {
+        use TimestampInterval::*;
+        Some(match unit {
+            b"YEAR" => Year,
+            b"QUARTER" => Quarter,
+            b"MONTH" => Month,
+            b"WEEK" => Week,
+            b"DAY" => Day,
+            b"HOUR" => Hour,
+            b"MINUTE" => Minute,
+            b"SECOND" => Second,
+            b"MICROSECOND" => Microsecond,
+            _ => return None,
+        })
+    }
+}
+
 /// Applies TiDB's string-named `TIMESTAMPDIFF` unit.
+#[inline]
 pub fn timestamp_diff(unit: &str, start: Time, end: Time) -> Result<i64, TimeError> {
-    let interval = match unit.to_ascii_uppercase().as_str() {
-        "YEAR" => TimestampInterval::Year,
-        "QUARTER" => TimestampInterval::Quarter,
-        "MONTH" => TimestampInterval::Month,
-        "WEEK" => TimestampInterval::Week,
-        "DAY" => TimestampInterval::Day,
-        "HOUR" => TimestampInterval::Hour,
-        "MINUTE" => TimestampInterval::Minute,
-        "SECOND" => TimestampInterval::Second,
-        "MICROSECOND" => TimestampInterval::Microsecond,
-        _ => return Err(TimeError::InvalidUnit(unit.to_owned())),
-    };
+    // The SQL path requires uppercase. This helper also accepts ASCII
+    // lowercase, but does not apply Unicode folding to timestamp units.
+    let interval = TimestampInterval::from_uppercase(unit.as_bytes())
+        .or_else(|| {
+            if unit.is_ascii() {
+                with_uppercase_unit(unit, TimestampInterval::from_uppercase)
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| TimeError::InvalidUnit(unit.to_owned()))?;
     Ok(start.core_time().timestamp_diff(end.core_time(), interval))
 }
 
 /// Extracts the integer representation for a datetime interval unit.
+#[inline]
 pub fn extract_datetime_num(time: Time, unit: &str) -> Result<i64, TimeError> {
     extract_datetime_num_with_error(time, unit).into_result()
 }
 
+#[inline]
 pub(crate) fn extract_datetime_num_with_error(time: Time, unit: &str) -> TemporalOutcome<i64> {
     with_uppercase_unit(unit, |uppercase| {
         let core = time.core_time();
@@ -390,10 +474,12 @@ pub(crate) fn extract_datetime_num_with_error(time: Time, unit: &str) -> Tempora
 }
 
 /// Extracts the integer representation for a duration interval unit.
+#[inline]
 pub fn extract_duration_num(duration: crate::MySqlDuration, unit: &str) -> Result<i64, TimeError> {
     extract_duration_num_with_error(duration, unit).into_result()
 }
 
+#[inline]
 pub(crate) fn extract_duration_num_with_error(
     duration: crate::MySqlDuration,
     unit: &str,
@@ -703,6 +789,16 @@ fn parse_datetime_core<TZ: TimeZone>(
     flags: crate::ConversionFlags,
     timezone: &TZ,
 ) -> Result<(CoreTime, bool), TimeError> {
+    // YYYY-MM-DD has no clock, fraction or zone. Keep the normal field
+    // bounds and calendar validation, skipping the general tokenizer.
+    if let [a, b, c, d, b'-', e, f, b'-', g, h] = *input.as_bytes() {
+        if !is_float && [a, b, c, d, e, f, g, h].iter().all(u8::is_ascii_digit) {
+            let pair = |x: u8, y: u8| i32::from((x - b'0') * 10 + (y - b'0'));
+            let year = pair(a, b) * 100 + pair(c, d);
+            let core = checked_core([year, pair(e, f), pair(g, h), 0, 0, 0], 0)?;
+            return Ok((core, false));
+        }
+    }
     let (mut parts, mut fraction, mut timezone_suffix, mut truncated) = split_datetime(input);
     let no_absorb =
         |parts: &[Cow<'_, str>]| parts.len() > 5 || (parts.len() == 1 && parts[0].len() > 4);
@@ -878,9 +974,7 @@ fn split_datetime(input: &str) -> (DateParts<'_>, &str, Option<TimezoneParts<'_>
     let fraction_index = get_frac_index(value);
     if fraction_index > 0 {
         let mut end = fraction_index as usize + 1;
-        while end < value.len() && value.as_bytes()[end].is_ascii_digit() {
-            end += 1;
-        }
+        end += digit_prefix(&value.as_bytes()[end..]);
         truncated = end != value.len();
         fraction = &value[fraction_index as usize + 1..end];
         let mut start = fraction_index as usize;
@@ -889,7 +983,7 @@ fn split_datetime(input: &str) -> (DateParts<'_>, &str, Option<TimezoneParts<'_>
         }
         value = &value[..start];
     }
-    let value = value.trim();
+    let value = trim_date_space(value);
     let mut parts = DateParts::new();
     let complete = visit_date_format_parts(value, |part| {
         parts.push(date_format_part(value, part));
@@ -1369,6 +1463,23 @@ mod tests {
     }
 
     #[test]
+    fn date_padding_preserves_unicode_whitespace_and_separators() {
+        for width in [0, 15, 16, 17, 33, 128] {
+            let pad = " ".repeat(width);
+            let text = format!("{pad}\u{3000}2024-02-29\u{a0}{pad}");
+            assert!(is_date_format(&text));
+            assert_eq!(parse_date_format(&text), parse_date_format("2024-02-29"));
+            assert!(!is_date_format(&pad));
+            let year = format!("{}2024", "0".repeat(width));
+            let fields = parse_date_format(&format!("{year}-02-29")).unwrap();
+            assert_eq!(fields, [year.as_str(), "02", "29"]);
+            let separators = "-".repeat(width + 1);
+            let text = format!("2024{separators}/02-29");
+            assert_eq!(parse_date_format(&text), parse_date_format("2024-02-29"));
+        }
+    }
+
+    #[test]
     fn test_is_clock_unit() {
         for (unit, expected) in [
             ("MICROSECOND", true),
@@ -1448,6 +1559,15 @@ mod tests {
         assert!(is_date_unit("DAY_ſECOND"));
         assert!(is_microsecond_unit("MıCROſECOND"));
         assert!(!is_clock_unit("MİNUTE"));
+        assert!(!is_date_unit("WEEK"));
+        assert!(TimestampInterval::from_uppercase(b"minute").is_none());
+        let time = Time::new(CoreTime::default(), TimeType::DateTime, 0).unwrap();
+        assert!(matches!(
+            timestamp_diff("MıNUTE", time, time),
+            Err(TimeError::InvalidUnit(_))
+        ));
+        assert!(is_clock_unit("MıNUTE_MıCROſECOND"));
+        assert!(!is_clock_unit("MıNUTE_MıCROſECONDſ"));
         assert!(!is_microsecond_unit("MICROﬆECOND"));
         assert_eq!(
             parse_duration_value("MıNUTE", "125").unwrap().nanoseconds,
@@ -1538,6 +1658,10 @@ mod tests {
             let start = Time::new(start, TimeType::DateTime, 6).unwrap();
             let end = Time::new(end, TimeType::DateTime, 6).unwrap();
             assert_eq!(timestamp_diff(unit, start, end).unwrap(), expected);
+            assert_eq!(
+                timestamp_diff(&unit.to_ascii_lowercase(), start, end).unwrap(),
+                expected
+            );
         }
     }
 

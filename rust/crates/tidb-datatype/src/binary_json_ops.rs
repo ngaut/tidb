@@ -420,14 +420,31 @@ impl BinaryJSON {
     }
 
     /// Builds TiDB's equality hash representation.
+    #[inline]
     pub fn hash_value(&self) -> Result<Vec<u8>, BinaryJSONError> {
-        let mut output = Vec::new();
-        self.append_hash_value(&mut output)?;
+        let Some(value) = self.canonical_view() else {
+            let mut output = Vec::new();
+            append_hash_value_fallback(self, &mut output)?;
+            return Ok(output);
+        };
+        let mut output = if matches!(
+            value.type_code,
+            JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT
+        ) {
+            if value.value == EMPTY_JSON_CONTAINER {
+                return Ok(vec![value.type_code, 0, 0, 0, 0]);
+            }
+            Vec::new()
+        } else {
+            Vec::with_capacity(1 + value.value.len())
+        };
+        append_hash_ref(value, &mut output)?;
         Ok(output)
     }
 
     /// Appends TiDB's equality hash representation into a reusable buffer.
     /// Leaves the buffer's contents intact when the value cannot be hashed.
+    #[inline]
     pub fn append_hash_value(&self, output: &mut Vec<u8>) -> Result<(), BinaryJSONError> {
         let start = output.len();
         let result = if let Some(value) = self.canonical_view() {
@@ -634,6 +651,9 @@ pub fn contains_binary_json(
     target: &BinaryJSON,
 ) -> Result<bool, BinaryJSONError> {
     if let (Some(object), Some(target)) = (object.canonical_view(), target.canonical_view()) {
+        if object.type_code >= JSON_TYPE_CODE_LITERAL {
+            return Ok(compare_json_refs(object, target).is_eq());
+        }
         return contains_ref(object, target);
     }
     contains_node(&object.to_node()?, &target.to_node()?)
@@ -652,21 +672,16 @@ pub fn overlaps_binary_json(
 
 /// Implements MySQL JSON_MERGE_PRESERVE.
 pub fn merge_binary_json(values: &[BinaryJSON]) -> Result<BinaryJSON, BinaryJSONError> {
-    let views: Option<SmallVec<[BinaryJSONRef<'_>; 4]>> =
-        values.iter().map(BinaryJSON::canonical_view).collect();
-    if let Some(views) = views {
-        if let [value] = values {
-            if value.type_code() != JSON_TYPE_CODE_OBJECT {
-                return Ok(value.clone());
-            }
+    if let [left, right] = values {
+        if let (Some(left), Some(right)) = (left.canonical_view(), right.canonical_view()) {
+            return merge_canonical(values, &[left, right]);
         }
-        let merged = merge_preserve_refs(&views)?;
-        // Flattening arrays cannot add a nesting level. Merging other
-        // values can, so retain the encoder's output depth check there.
-        if views.iter().all(|view| view.type_code == JSON_TYPE_CODE_ARRAY) {
-            return Ok(merged);
-        }
-        return merged.validate_layout();
+    } else if let Some(views) = values
+        .iter()
+        .map(BinaryJSON::canonical_view)
+        .collect::<Option<SmallVec<[BinaryJSONRef<'_>; 4]>>>()
+    {
+        return merge_canonical(values, &views);
     }
     let values = values
         .iter()
@@ -674,6 +689,53 @@ pub fn merge_binary_json(values: &[BinaryJSON]) -> Result<BinaryJSON, BinaryJSON
         .collect::<Result<Vec<_>, _>>()?;
     let merged = merge_binary_nodes(&values);
     BinaryJSON::from_node(&merged)
+}
+
+fn merge_canonical(
+    values: &[BinaryJSON],
+    views: &[BinaryJSONRef<'_>],
+) -> Result<BinaryJSON, BinaryJSONError> {
+    if let &[left, right] = views {
+        if left.type_code == right.type_code
+            && matches!(left.type_code, JSON_TYPE_CODE_OBJECT | JSON_TYPE_CODE_ARRAY)
+        {
+            // Repack the non-empty container without a recursive merge or depth walk.
+            let other = match (
+                left.value == EMPTY_JSON_CONTAINER,
+                right.value == EMPTY_JSON_CONTAINER,
+            ) {
+                (true, true) => return Ok(values[0].clone()),
+                (true, false) => Some(right),
+                (false, true) => Some(left),
+                _ => None,
+            };
+            if let Some(other) = other {
+                if other.type_code == JSON_TYPE_CODE_OBJECT {
+                    return merge_preserve_objects(&[other])?.finish_edit(false);
+                }
+                let array = other.container()?;
+                let children = (0..array.count)
+                    .map(|i| array.child(i).expect("validated array element"));
+                return encode_view_array(children)?.finish_flattened_array(values);
+            }
+        }
+    }
+    if let [value] = values {
+        if value.type_code() != JSON_TYPE_CODE_OBJECT {
+            return Ok(value.clone());
+        }
+    }
+    let merged = merge_preserve_refs(views)?;
+    if views.len() == 1
+        || views.windows(2).any(|pair| {
+            pair[0].type_code == JSON_TYPE_CODE_OBJECT
+                && pair[1].type_code == JSON_TYPE_CODE_OBJECT
+        })
+    {
+        // Adjacent objects merge recursively and can add levels at duplicate keys.
+        return merged.validate_layout();
+    }
+    merged.finish_flattened_array(values)
 }
 
 /// Go `MergePatchBinaryJSON` (RFC 7396), whose `nil` arguments are SQL
@@ -895,12 +957,36 @@ fn merge_preserve_objects(objects: &[BinaryJSONRef<'_>]) -> Result<BinaryJSON, B
 }
 
 fn merge_preserve_refs(values: &[BinaryJSONRef<'_>]) -> Result<BinaryJSON, BinaryJSONError> {
-    if values.len() == 2
-        && values.iter().all(|value| {
-            !matches!(value.type_code, JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT)
-        })
-    {
-        return encode_view_array(values.iter().copied());
+    if let &[left, right] = values {
+        if left.type_code == JSON_TYPE_CODE_OBJECT && right.type_code == JSON_TYPE_CODE_OBJECT {
+            return merge_preserve_objects(values);
+        }
+        // Preserve the object writer's normalization even for an isolated object.
+        let object;
+        let (left, right) = if left.type_code == JSON_TYPE_CODE_OBJECT {
+            object = merge_preserve_objects(&[left])?;
+            (object.view(), right)
+        } else if right.type_code == JSON_TYPE_CODE_OBJECT {
+            object = merge_preserve_objects(&[right])?;
+            (left, object.view())
+        } else {
+            (left, right)
+        };
+        let left_array = left.type_code == JSON_TYPE_CODE_ARRAY;
+        let right_array = right.type_code == JSON_TYPE_CODE_ARRAY;
+        if !left_array && !right_array {
+            return encode_view_array([left, right].into_iter());
+        }
+        if left_array != right_array {
+            let (array, value) = if left_array { (left, right) } else { (right, left) };
+            let array = array.container()?;
+            let index = if left_array { array.count } else { 0 };
+            return array.rewrite(
+                JSON_TYPE_CODE_ARRAY,
+                JSONContainerEdit::Insert { index, key: &[], value },
+                &[],
+            );
+        }
     }
     let mut groups = SmallVec::<[MergeValue<'_>; 4]>::new();
     let mut remain = values;
@@ -1335,64 +1421,53 @@ fn walk_value(
 /// next pattern char. Case handling is the caller's (fold for `_ci`
 /// collations); this matcher is the wildcard state machine itself.
 pub fn like_matches(text: &str, pattern: &str, escape: char) -> bool {
-    let text = text.chars().collect::<Vec<_>>();
-    let pattern = pattern.chars().collect::<Vec<_>>();
-    let mut memo = std::collections::HashMap::new();
-    like_matches_from(&text, &pattern, escape, 0, 0, &mut memo)
-}
-
-fn like_matches_from(
-    text: &[char],
-    pattern: &[char],
-    escape: char,
-    text_index: usize,
-    pattern_index: usize,
-    memo: &mut std::collections::HashMap<(usize, usize), bool>,
-) -> bool {
-    if let Some(result) = memo.get(&(text_index, pattern_index)) {
-        return *result;
+    let mut text = text.chars();
+    let mut pattern = pattern.chars();
+    let mut retry = None;
+    loop {
+        match pattern.next() {
+            Some(c) if c == escape => {
+                let Some(literal) = pattern.next() else {
+                    return false;
+                };
+                if text.next() == Some(literal) {
+                    continue;
+                }
+            }
+            Some('%') => {
+                // Like Go's CompilePattern, treat %_ as _% so retries
+                // never rescan a run of mandatory single-character matches.
+                while escape != '_' && pattern.as_str().starts_with('_') {
+                    pattern.next();
+                    if text.next().is_none() {
+                        return false;
+                    }
+                }
+                if pattern.as_str().is_empty() {
+                    return true;
+                }
+                // Only the most recent wildcard needs a retry point. It can
+                // absorb any extra input that an earlier wildcard could skip.
+                retry = Some((text.clone(), pattern.clone()));
+                continue;
+            }
+            Some(c) => {
+                if text.next().is_some_and(|ch| c == '_' || ch == c) {
+                    continue;
+                }
+            }
+            None if text.as_str().is_empty() => return true,
+            _ => {}
+        }
+        let Some((start, tail)) = &mut retry else {
+            return false;
+        };
+        if start.next().is_none() {
+            return false;
+        }
+        text = start.clone();
+        pattern = tail.clone();
     }
-    let result = if pattern_index == pattern.len() {
-        text_index == text.len()
-    } else if pattern[pattern_index] == escape {
-        pattern.get(pattern_index + 1).is_some_and(|literal| {
-            text.get(text_index) == Some(literal)
-                && like_matches_from(
-                    text,
-                    pattern,
-                    escape,
-                    text_index + 1,
-                    pattern_index + 2,
-                    memo,
-                )
-        })
-    } else if pattern[pattern_index] == '%' {
-        like_matches_from(text, pattern, escape, text_index, pattern_index + 1, memo)
-            || (text_index < text.len()
-                && like_matches_from(text, pattern, escape, text_index + 1, pattern_index, memo))
-    } else if pattern[pattern_index] == '_' {
-        text_index < text.len()
-            && like_matches_from(
-                text,
-                pattern,
-                escape,
-                text_index + 1,
-                pattern_index + 1,
-                memo,
-            )
-    } else {
-        text.get(text_index) == pattern.get(pattern_index)
-            && like_matches_from(
-                text,
-                pattern,
-                escape,
-                text_index + 1,
-                pattern_index + 1,
-                memo,
-            )
-    };
-    memo.insert((text_index, pattern_index), result);
-    result
 }
 
 fn selected_indices(selection: &JSONPathArraySelection, length: usize) -> Range<usize> {
@@ -1482,8 +1557,29 @@ fn contains_ref(
         }
         (JSON_TYPE_CODE_ARRAY, _) => {
             let object = object.container()?;
-            for index in 0..object.count {
-                if contains_ref(object.child(index)?, target)? {
+            for (index, kind) in object.child_type_codes().enumerate() {
+                // Objects cannot contain scalars. A string can only match
+                // another string or be contained in a nested array.
+                if kind != target.type_code
+                    && kind != JSON_TYPE_CODE_ARRAY
+                    && (kind == JSON_TYPE_CODE_OBJECT
+                        || target.type_code == crate::JSON_TYPE_CODE_STRING)
+                {
+                    continue;
+                }
+                let found = if kind == target.type_code
+                    && matches!(kind, JSON_TYPE_CODE_INT64 | JSON_TYPE_CODE_UINT64)
+                {
+                    // Same-kind integers compare exactly. Mixed numeric types
+                    // still use Go's conversion and float comparison rules.
+                    object.child_payload(index)?.value.first_chunk::<8>()
+                        == target.value.first_chunk::<8>()
+                } else if kind == crate::JSON_TYPE_CODE_STRING && target.type_code == kind {
+                    object.child_payload(index)?.string_bytes() == target.string_bytes()
+                } else {
+                    contains_ref(object.child(index)?, target)?
+                };
+                if found {
                     return Ok(true);
                 }
             }
@@ -1719,6 +1815,7 @@ impl ValidatedBinaryJSONRef<'_> {
     }
 
     /// Appends the TiDB equality hash representation of this cell.
+    #[inline]
     pub fn append_hash_value(self, output: &mut Vec<u8>) -> Result<(), BinaryJSONError> {
         match self.canonical_view() {
             Some(value) => append_hash_ref(value, output),
@@ -1754,7 +1851,18 @@ fn hash_ref_size(value: BinaryJSONRef<'_>) -> Result<usize, BinaryJSONError> {
     Ok(size)
 }
 
+#[inline]
 fn append_hash_ref(value: BinaryJSONRef<'_>, output: &mut Vec<u8>) -> Result<(), BinaryJSONError> {
+    if matches!(
+        value.type_code,
+        JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT
+    ) {
+        if value.value == EMPTY_JSON_CONTAINER {
+            output.extend_from_slice(&[value.type_code, 0, 0, 0, 0]);
+            return Ok(());
+        }
+        return append_hash_container(value, output);
+    }
     if matches!(value.type_code, JSON_TYPE_CODE_INT64 | JSON_TYPE_CODE_UINT64) {
         let integer = u64::from_le_bytes(
             value
@@ -1774,24 +1882,85 @@ fn append_hash_ref(value: BinaryJSONRef<'_>, output: &mut Vec<u8>) -> Result<(),
             return Ok(());
         }
     }
-    output.push(value.type_code);
-    if matches!(value.type_code, JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT) {
-        let container = value.container()?;
-        output.extend_from_slice(&(container.count as u32).to_le_bytes());
-        for index in 0..container.count {
-            if value.type_code == JSON_TYPE_CODE_OBJECT {
-                let key = container.key(index)?;
-                encode_uvarint(key.len(), output);
-                output.extend_from_slice(key);
-            }
-            append_hash_ref(container.child(index)?, output)?;
-        }
-    } else {
-        output.extend_from_slice(value.value);
+    // Write the type and small payload together in one fixed-size copy.
+    let tag = value.type_code;
+    match *value.value {
+        [a] => output.extend_from_slice(&[tag, a]),
+        [a, b] => output.extend_from_slice(&[tag, a, b]),
+        [a, b, c] => output.extend_from_slice(&[tag, a, b, c]),
+        [a, b, c, d] => output.extend_from_slice(&[tag, a, b, c, d]),
+        [a, b, c, d, e] => output.extend_from_slice(&[tag, a, b, c, d, e]),
+        [a, b, c, d, e, f] => output.extend_from_slice(&[tag, a, b, c, d, e, f]),
+        [a, b, c, d, e, f, g] => output.extend_from_slice(&[tag, a, b, c, d, e, f, g]),
+        [a, b, c, d, e, f, g, h] => output.extend_from_slice(&[tag, a, b, c, d, e, f, g, h]),
+        _ => append_raw_hash(value, output),
     }
     Ok(())
 }
 
+#[inline]
+fn append_raw_hash(value: BinaryJSONRef<'_>, output: &mut Vec<u8>) {
+    output.push(value.type_code);
+    output.extend_from_slice(value.value);
+}
+
+#[inline]
+fn append_hash_key(key: &[u8], output: &mut Vec<u8>) {
+    encode_uvarint(key.len(), output);
+    output.extend_from_slice(key);
+}
+
+fn append_hash_container(
+    mut value: BinaryJSONRef<'_>,
+    output: &mut Vec<u8>,
+) -> Result<(), BinaryJSONError> {
+    loop {
+        let container = value.container()?;
+        if output.capacity() == 0 {
+            // Estimate without a second walk. The hash omits the four-byte
+            // size. Five-byte value entries need at most two bytes (inline
+            // literals), and six-byte key entries become 1–3 byte lengths.
+            let saved = if value.type_code == JSON_TYPE_CODE_OBJECT {
+                6
+            } else {
+                3
+            };
+            output.reserve(1 + value.value.len() - 4 - saved * container.count);
+        }
+        let mut header = [value.type_code; 5];
+        header[1..].copy_from_slice(&(container.count as u32).to_le_bytes());
+        output.extend_from_slice(&header);
+        // A singleton container has no siblings to resume after its child.
+        if container.count == 1 {
+            if value.type_code == JSON_TYPE_CODE_OBJECT {
+                append_hash_key(container.key(0)?, output);
+            }
+            value = container.child(0)?;
+            if matches!(
+                value.type_code,
+                JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT
+            ) {
+                continue;
+            }
+            return append_hash_ref(value, output);
+        }
+        for index in 0..container.count {
+            if value.type_code == JSON_TYPE_CODE_OBJECT {
+                append_hash_key(container.key(index)?, output);
+            }
+            let child = container.child(index)?;
+            // Long strings need neither normalization nor a fixed-width copy.
+            if child.type_code == crate::JSON_TYPE_CODE_STRING && child.value.len() > 8 {
+                append_raw_hash(child, output);
+            } else {
+                append_hash_ref(child, output)?;
+            }
+        }
+        return Ok(());
+    }
+}
+
+#[cold]
 fn append_hash_value_fallback(
     value: &BinaryJSON,
     output: &mut Vec<u8>,
@@ -2091,6 +2260,26 @@ fn remove_node(document: &mut JSONNode, legs: &[JSONPathLeg]) {
 mod tests {
     use super::*;
     use crate::{parse_json_path_expr, CoreTime, MySqlDuration, Time, TimeType};
+
+    #[test]
+    fn like_matches_wildcard_retries_and_unicode_escapes() {
+        for (text, pattern, escape, expected) in [
+            ("a🦀bcd", "a%__d", '語', true),
+            ("🦀", "%__", '語', false),
+            ("a_b", "%語_b", '語', true),
+            ("ab", "%語_b", '語', false),
+            ("a%", "%_%", '_', true),
+            ("ab", "%_%", '_', false),
+            ("a%", "a%%", '%', true),
+            ("a語", "%語", '語', false),
+            ("babbbc", "%ab%bc", '語', true),
+            ("abababa", "%aba%aba", '語', true),
+            ("ababa", "%aba%aba", '語', false),
+        ] {
+            assert_eq!(like_matches(text, pattern, escape), expected, "{pattern}");
+        }
+        assert!(like_matches(&"a".repeat(100_000), "%a", '語'));
+    }
 
     fn json(text: &str) -> BinaryJSON {
         BinaryJSON::parse(text).unwrap()
@@ -2655,6 +2844,39 @@ mod tests {
     }
 
     #[test]
+    fn merge_preserve_flattening_at_depth_limit() {
+        let nested = format!("{}0{}", "[".repeat(99), "]".repeat(99));
+        let array = json(&format!("[{nested}]"));
+        // Parsed inputs have a cached depth. Wire edits can have a checked
+        // layout without a cached depth.
+        for input in [array.clone(), array.finish_edit(false).unwrap()] {
+            for (values, expected) in [
+                (vec![input.clone(), json("1")], format!("[{nested},1]")),
+                (vec![json("false"), input.clone()], format!("[false,{nested}]")),
+                (vec![json("{}"), input, json("[]")], format!("[{{}},{nested}]")),
+            ] {
+                let merged = merge_binary_json(&values).unwrap();
+                assert_eq!(merged.value(), json(&expected).value());
+                assert_eq!(merged.element_depth().unwrap(), MAX_JSON_DEPTH + 1);
+            }
+        }
+
+        let deep_object = json(&format!(r#"{{"x":{nested}}}"#));
+        assert_eq!(
+            merge_binary_json(&[json("[]"), deep_object.clone(), json("{}")]),
+            Err(BinaryJSONError::TooDeep)
+        );
+        let object = deep_object;
+        for values in [[object.clone(), json("{}")], [json("{}"), object.clone()]] {
+            let merged = merge_binary_json(&values).unwrap();
+            assert_eq!(merged.value(), object.value());
+            assert_eq!(merged.element_depth().unwrap(), MAX_JSON_DEPTH + 1);
+        }
+        let empty = merge_binary_json(&[json("[]"), json("[]")]).unwrap();
+        assert_eq!(empty.element_depth().unwrap(), 1);
+    }
+
+    #[test]
     fn merge_patch_keeps_deletions_and_replacements_for_unsorted_input() {
         let mut payload = json(r#"{"a":1,"b":[2]}"#).value().to_vec();
         payload[8..20].rotate_left(6);
@@ -2678,6 +2900,10 @@ mod tests {
             ("1", "1", true),
             ("[1]", "1", true),
             ("[1,2]", "[1]", true),
+            (r#"[{"x":1}]"#, "1", false),
+            (r#"[{"x":1},[1]]"#, "1.0", true),
+            (r#"["x",["needle"]]"#, r#""needle""#, true),
+            ("[18446744073709551615]", "18446744073709551614", false),
             ("[1,2]", "[1,3]", false),
             ("[1,2]", r#"["1"]"#, false),
             (r#"[1,2,[1,3]]"#, "[1,3]", true),
@@ -3050,6 +3276,29 @@ mod tests {
             borrowed.append_hash_value(&mut output).unwrap();
             assert_eq!(&output[..6], b"prefix");
             assert_eq!(&output[6..], expected);
+        }
+    }
+
+    #[test]
+    fn hash_append_handles_short_strings_and_nested_empty_containers() {
+        let mut out = vec![0x55];
+        for n in (0..10).chain([127, 128, 129]) {
+            let value = json(&format!("\"{}\"", "x".repeat(n)));
+            out.truncate(1);
+            value.append_hash_value(&mut out).unwrap();
+            assert_eq!(&out[..2], &[0x55, value.type_code()]);
+            assert_eq!(&out[2..], value.value());
+        }
+        for text in ["[]", "{}"] {
+            let value = json(text);
+            let empty = [value.type_code(), 0, 0, 0, 0];
+            assert_eq!(value.hash_value().unwrap(), empty);
+            let mut expected = [JSON_TYPE_CODE_ARRAY, 1, 0, 0, 0].repeat(3);
+            expected.extend_from_slice(&empty);
+            assert_eq!(
+                json(&format!("[[[{text}]]]")).hash_value().unwrap(),
+                expected
+            );
         }
     }
 

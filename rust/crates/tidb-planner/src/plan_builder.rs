@@ -1444,27 +1444,88 @@ fn find_field_name_in(
     path: &[String],
     index: Option<&tidb_expr::FieldNameIndex>,
 ) -> Option<usize> {
+    resolve_field_name(names, path, index).ok().flatten()
+}
+
+// A second non-redundant match is ambiguous. Share the scan with the
+// diagnostic path so it observes exactly the same visibility and qualifiers.
+fn resolve_field_name(
+    names: &[FieldName],
+    path: &[String],
+    index: Option<&tidb_expr::FieldNameIndex>,
+) -> Result<Option<usize>, ()> {
     let (db, table, column) = match path {
         [column] => (None, None, column.as_str()),
         [table, column] => (None, Some(table.as_str()), column.as_str()),
         [db, table, column] => (Some(db.as_str()), Some(table.as_str()), column.as_str()),
-        _ => return None,
+        _ => return Ok(None),
     };
-    let lower_column = index.map(|_| tidb_mysql::to_lowercase(column));
-    let positions: Box<dyn Iterator<Item = usize>> = match (index, &lower_column) {
-        (Some(index), Some(lower_column)) => Box::new(index.positions(lower_column)),
-        _ => Box::new(0..names.len()),
-    };
+    if let Some(index) = index {
+        let column = tidb_mysql::to_lowercase_cow(column);
+        let table = table.map(tidb_mysql::to_lowercase_cow);
+        let db = db.map(tidb_mysql::to_lowercase_cow);
+        return resolve_field_positions(names, index.positions(&column), |name| {
+            table
+                .as_deref()
+                .is_none_or(|t| matches_normalized_qualifier(&name.names.table.lower, t))
+                && db
+                    .as_deref()
+                    .is_none_or(|d| matches_normalized_qualifier(&name.names.database.lower, d))
+                && name.names.column.lower == column
+        });
+    }
+    // An ASCII spelling can be compared in place. Fold Unicode once,
+    // before checking byte lengths (for example, İ lowers to i).
+    let column =
+        if column.is_ascii() || matches!(names, [name] if name.names.column.lower == column) {
+            std::borrow::Cow::Borrowed(column)
+        } else {
+            tidb_mysql::to_lowercase_cow(column)
+        };
+    resolve_field_positions(names, 0..names.len(), |f| {
+        matches_written_column(&f.names.column.lower, &column)
+            && table.is_none_or(|t| {
+                f.names.table.lower == t || lower_name_matches(&f.names.table.lower, t)
+            })
+            && db.is_none_or(|d| {
+                f.names.database.lower == d || lower_name_matches(&f.names.database.lower, d)
+            })
+    })
+}
+
+// Generated aliases often share a long prefix. Check the suffix before
+// scanning the whole spelling, including for different table qualifiers.
+#[inline]
+fn matches_normalized_qualifier(lower: &str, target: &str) -> bool {
+    lower.len() == target.len()
+        && lower.as_bytes().last() == target.as_bytes().last()
+        && lower == target
+}
+
+#[inline]
+fn matches_written_column(lower: &str, target: &str) -> bool {
+    lower.len() == target.len()
+        && lower
+            .as_bytes()
+            .last()
+            .zip(target.as_bytes().last())
+            .is_none_or(|(a, b)| a.eq_ignore_ascii_case(b))
+        && lower.eq_ignore_ascii_case(target)
+}
+
+#[inline]
+fn resolve_field_positions(
+    names: &[FieldName],
+    positions: impl Iterator<Item = usize>,
+    matches: impl Fn(&FieldName) -> bool,
+) -> Result<Option<usize>, ()> {
     let mut found = None;
     for index in positions {
         let name = &names[index];
         if name.hidden || name.not_explicit_usable {
             continue;
         }
-        let matches = lower_name_matches(&name.names.column.lower, column)
-            && table.is_none_or(|t| lower_name_matches(&name.names.table.lower, t))
-            && db.is_none_or(|d| lower_name_matches(&name.names.database.lower, d));
-        if matches {
+        if matches(name) {
             if let Some(previous) = found {
                 // Go: "Do not allow multiple non-redundant columns with the
                 // same name" -- a redundant USING/NATURAL copy yields to the
@@ -1476,12 +1537,12 @@ fn find_field_name_in(
                     }
                     continue;
                 }
-                return None;
+                return Err(());
             }
             found = Some(index);
         }
     }
-    found
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -1530,35 +1591,9 @@ pub(crate) fn partition_name_matches(definition: &str, written: &str) -> bool {
 /// miss. Returns the path as written for the error text.
 #[must_use]
 pub(crate) fn field_name_ambiguity(names: &[FieldName], path: &[String]) -> Option<String> {
-    let (db, table, column) = match path {
-        [column] => (None, None, column.as_str()),
-        [table, column] => (None, Some(table.as_str()), column.as_str()),
-        [db, table, column] => (Some(db.as_str()), Some(table.as_str()), column.as_str()),
-        _ => return None,
-    };
-    let mut found: Option<usize> = None;
-    for (index, name) in names.iter().enumerate() {
-        if name.hidden || name.not_explicit_usable {
-            continue;
-        }
-        let matches = lower_name_matches(&name.names.column.lower, column)
-            && table.is_none_or(|t| lower_name_matches(&name.names.table.lower, t))
-            && db.is_none_or(|d| lower_name_matches(&name.names.database.lower, d));
-        if matches {
-            if let Some(previous) = found {
-                let previous: &FieldName = &names[previous];
-                if previous.redundant || name.redundant {
-                    if !name.redundant {
-                        found = Some(index);
-                    }
-                    continue;
-                }
-                return Some(path.join("."));
-            }
-            found = Some(index);
-        }
-    }
-    None
+    resolve_field_name(names, path, None)
+        .is_err()
+        .then(|| path.join("."))
 }
 
 impl ColumnResolver for PlanScopeResolver<'_> {

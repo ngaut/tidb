@@ -17,8 +17,8 @@ use crate::bytes::{encode_bytes, peek_bytes_len};
 use crate::decimal::{decode_decimal, encode_decimal, peek_decimal_len};
 use crate::float::{decode_float, encode_float};
 use crate::number::{
-    decode_int, decode_uint, decode_uvarint, decode_varint, encode_int, encode_uint,
-    encode_uvarint, encode_varint,
+    append_integer_value, decode_int, decode_uint, decode_uvarint, decode_varint, encode_int,
+    encode_uint, encode_uvarint, encode_varint, zigzag,
 };
 use crate::CodecError;
 use chrono::{TimeZone, Utc};
@@ -377,14 +377,8 @@ fn append_value_iter<'a, TZ: TimeZone + 'static>(
             Datum::Null => output.push(NIL_FLAG),
             Datum::MinNotNull => output.push(BYTES_FLAG),
             Datum::MaxValue => output.push(MAX_FLAG),
-            Datum::Int(value) => {
-                output.push(VARINT_FLAG);
-                encode_varint(output, *value);
-            }
-            Datum::UInt(value) => {
-                output.push(UVARINT_FLAG);
-                encode_uvarint(output, *value);
-            }
+            Datum::Int(value) => append_integer_value(output, VARINT_FLAG, zigzag(*value)),
+            Datum::UInt(value) => append_integer_value(output, UVARINT_FLAG, *value),
             Datum::Decimal(value) => {
                 output.push(DECIMAL_FLAG);
                 err = encode_decimal(output, value);

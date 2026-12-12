@@ -134,6 +134,22 @@ json_class!(
             ctx, "json_unquote", args, EvalType::String, &[EvalType::String],
             ScalarFuncSig::JsonUnquoteSig,
         )?;
+        // Plain literals are returned unchanged. Keep long strings in
+        // immutable storage so repeated evaluations can retain the bytes.
+        if let Expression::Constant(c) = &mut bf.args[0] {
+            use tidb_datatype::{Datum, StringDatum};
+            if let Some(Datum::String(text)) = c.literal_value() {
+                let collation = text.collation();
+                if !matches!(text.bytes(), [b'"', .., b'"']) {
+                    if text.bytes().len() <= StringDatum::INLINE_CAPACITY {
+                        c.value = Datum::String(StringDatum::from_slice(text.bytes(), collation));
+                    } else if let Datum::String(text) = std::mem::replace(&mut c.value, Datum::Null) {
+                        let bytes = text.into_bytes().into();
+                        c.value = Datum::String(StringDatum::from_shared_bytes(bytes, collation));
+                    }
+                }
+            }
+        }
         bf.tp.set_flen(type_of(&bf.args[0]).flen());
         bf.tp.add_flags(FieldTypeFlags::BINARY);
         disable_parse_json_flag_4_expr(&mut bf.args[0]);

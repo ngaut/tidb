@@ -15,6 +15,8 @@
 use std::cmp::Ordering;
 use std::fmt;
 
+use smallvec::SmallVec;
+
 use tidb_goruntime::go_hex;
 use tidb_mysql::errors::{errcode, FormatArg, SqlError};
 use tidb_terror::{TerrorClass, TerrorCode, TerrorError};
@@ -28,12 +30,24 @@ use crate::{ConversionContext, TruncationPolicy};
 /// Leading zero bytes are significant for rendering and raw-string access.
 /// Numeric conversion and comparison ignore them, exactly as the Go source
 /// does.
-#[derive(Debug, Clone, Default, Eq, Hash, PartialEq)]
-pub struct BinaryLiteral(Vec<u8>);
+#[derive(Debug, Default, Eq, Hash, PartialEq)]
+pub struct BinaryLiteral(SmallVec<[u8; INLINE_BYTES]>);
+
+// Two machine words fit in SmallVec alongside its length.
+const INLINE_BYTES: usize = 2 * size_of::<usize>();
+
+// SmallVec's generic Clone copies elements individually. Use the byte
+// slice constructor so spilled literals can be cloned in bulk.
+impl Clone for BinaryLiteral {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self::from(self.as_bytes())
+    }
+}
 
 impl BinaryLiteral {
     /// The zero-length literal used by empty bit and hexadecimal syntax.
-    pub const ZERO: Self = Self(Vec::new());
+    pub const ZERO: Self = Self(SmallVec::new_const());
 
     /// Creates a literal from a big-endian unsigned value.
     ///
@@ -43,8 +57,8 @@ impl BinaryLiteral {
     pub fn from_uint(value: u64, width: Option<BinaryLiteralWidth>) -> Self {
         let encoded = value.to_be_bytes();
         match width {
-            Some(width) => Self(encoded[encoded.len() - usize::from(width.get())..].to_vec()),
-            None => Self(trim_leading_zero_bytes(&encoded).to_vec()),
+            Some(width) => Self::from(&encoded[encoded.len() - usize::from(width.get())..]),
+            None => Self::from(trim_leading_zero_bytes(&encoded)),
         }
     }
 
@@ -55,7 +69,11 @@ impl BinaryLiteral {
 
     /// Consumes the literal and returns its unchanged bytes.
     pub fn into_bytes(self) -> Vec<u8> {
-        self.0
+        if self.0.spilled() {
+            self.0.into_vec()
+        } else {
+            self.0.as_slice().to_vec()
+        }
     }
 
     /// Source `Datum.GetBinaryLiteral4Cmp`: the bytes a comparison sees.
@@ -234,19 +252,19 @@ static BIT_TEXT: [&str; 256] = {
 
 impl From<Vec<u8>> for BinaryLiteral {
     fn from(bytes: Vec<u8>) -> Self {
-        Self(bytes)
+        Self(SmallVec::from_vec(bytes))
     }
 }
 
 impl From<&[u8]> for BinaryLiteral {
     fn from(bytes: &[u8]) -> Self {
-        Self(bytes.to_vec())
+        Self(SmallVec::from_slice(bytes))
     }
 }
 
 impl<const N: usize> From<&[u8; N]> for BinaryLiteral {
     fn from(bytes: &[u8; N]) -> Self {
-        Self(bytes.to_vec())
+        Self(SmallVec::from_slice(bytes))
     }
 }
 
@@ -527,23 +545,26 @@ pub fn parse_bit_str(input: &str) -> Result<BinaryLiteral, BinaryLiteralParseErr
     }
 
     let (prefix, aligned) = payload.split_at(payload.len() % 8);
-    let mut output = Vec::with_capacity(payload.len().div_ceil(8));
+    let mut output = literal_buffer(payload.len().div_ceil(8));
+    let mut bytes = output.iter_mut();
     if !prefix.is_empty() {
-        output.push(parse_bit_digits(prefix)?);
+        *bytes.next().unwrap() = parse_bit_digits(prefix)?;
     }
     const LOW_BITS: u64 = 0x0101_0101_0101_0101;
     const ASCII_ZEROES: u64 = u64::from_le_bytes([b'0'; 8]);
-    for digits in aligned.as_chunks::<8>().0 {
+    for (dst, digits) in bytes.zip(aligned.as_chunks::<8>().0) {
         let word = u64::from_le_bytes(*digits);
         let invalid_bits = (word & !LOW_BITS) ^ ASCII_ZEROES;
         if invalid_bits != 0 {
             let first_invalid = invalid_bits.trailing_zeros() as usize / 8;
-            return Err(BinaryLiteralParseError::InvalidBitDigit(digits[first_invalid]));
+            return Err(BinaryLiteralParseError::InvalidBitDigit(
+                digits[first_invalid],
+            ));
         }
         // Multiplying gathers each byte's low bit into the high byte,
         // with the first input digit becoming the most significant bit.
         let byte = ((word & LOW_BITS).wrapping_mul(0x8040_2010_0804_0201) >> 56) as u8;
-        output.push(byte);
+        *dst = byte;
     }
     Ok(BinaryLiteral(output))
 }
@@ -581,7 +602,7 @@ pub fn parse_hex_str(input: &str) -> Result<BinaryLiteral, BinaryLiteralParseErr
     }
 
     let (head, pairs) = payload.as_rchunks::<2>();
-    let mut output = vec![0; payload.len().div_ceil(2)];
+    let mut output = literal_buffer(payload.len().div_ceil(2));
     if let [digit] = *head {
         go_hex::decode_pairs(&mut output[..1], &[[b'0', digit]])
             .map_err(BinaryLiteralParseError::InvalidHexDigit)?;
@@ -589,6 +610,15 @@ pub fn parse_hex_str(input: &str) -> Result<BinaryLiteral, BinaryLiteralParseErr
     go_hex::decode_pairs(&mut output[head.len()..], pairs)
         .map_err(BinaryLiteralParseError::InvalidHexDigit)?;
     Ok(BinaryLiteral(output))
+}
+
+#[inline]
+fn literal_buffer(len: usize) -> SmallVec<[u8; INLINE_BYTES]> {
+    if len <= INLINE_BYTES {
+        SmallVec::from_buf_and_len([0; INLINE_BYTES], len)
+    } else {
+        SmallVec::from_vec(vec![0; len])
+    }
 }
 
 fn trim_apostrophes(mut bytes: &[u8]) -> &[u8] {

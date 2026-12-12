@@ -123,7 +123,7 @@ fn simple_case_borrows_unchanged_text_and_transforms_raw_escape_runs() {
     assert_eq!(to_lowercase_cow("prefix_İΣ"), "prefix_iσ");
     assert_eq!(
         to_uppercase_cow("PREFIX_\u{10ffc3}\u{10ff89}\u{10ffe2}\u{10ff82}"),
-        "PREFIX_\u{10ffc3}\u{10ff89}��"
+        "PREFIX_É��"
     );
 }
 
@@ -158,4 +158,52 @@ fn maps_two_byte_runs_across_encoding_width_changes() {
         );
     }
     assert_eq!(to_uppercase_cow(&format!("{lower}ſß")), format!("{run}Sß"));
+}
+
+#[test]
+fn simple_case_maps_utf8_carried_in_raw_bytes() {
+    // C3 89 is É, C4 B0 is İ. A truncated E2 82 yields two Go RuneErrors.
+    let upper = "\u{10ffc3}\u{10ff89}\u{10ffc4}\u{10ffb0}\u{10ffe2}\u{10ff82}";
+    assert_eq!(to_lowercase_cow(upper), "éi��");
+    assert_eq!(to_uppercase_cow("\u{10ffc3}\u{10ffa9}"), "É");
+    // A literal U+10FFFF is itself carried as four escapes.
+    let reserved = "\u{10fff4}\u{10ff8f}\u{10ffbf}\u{10ffbf}";
+    assert_eq!(to_lowercase_cow(reserved), reserved);
+}
+
+#[test]
+fn simple_case_borrows_reserved_literals_but_rewrites_malformed_neighbors() {
+    // U+10FF80 in the byte carrier is the escaped sequence F4 8F BE 80.
+    let reserved = "\u{10fff4}\u{10ff8f}\u{10ffbe}\u{10ff80}";
+    let unchanged = format!("{reserved}.{reserved}");
+    assert!(matches!(to_lowercase_cow(&unchanged), Cow::Borrowed(_)));
+    assert!(matches!(to_uppercase_cow(&unchanged), Cow::Borrowed(_)));
+
+    for invalid in [
+        "\u{10ffe0}\u{10ff80}\u{10ffaf}",           // overlong
+        "\u{10ffed}\u{10ffa0}\u{10ff80}",           // surrogate
+        "\u{10fff4}\u{10ff90}\u{10ff80}\u{10ff80}", // above U+10FFFF
+        "\u{10fff4}\u{10ff8f}\u{10ffbe}",           // truncated
+    ] {
+        let written = format!("{reserved}{invalid}İ{reserved}");
+        let errors = "�".repeat(invalid.chars().count());
+        let lower = format!("{reserved}{errors}i{reserved}");
+        assert_eq!(to_lowercase_cow(&written), lower);
+        assert!(lowercase_equal(&written, &lower));
+        assert!(!equal_fold(&written, &lower));
+    }
+}
+
+#[test]
+fn equal_fold_keeps_complete_escaped_runes_at_shared_prefix_boundaries() {
+    for width in 0..32 {
+        let prefix = format!("{}{}", "列".repeat(20), ".".repeat(width));
+        let capital = format!("{prefix}\u{10ffc3}\u{10ff89}");
+        let lower = format!("{prefix}\u{10ffc3}\u{10ffa9}");
+        let different = format!("{prefix}\u{10ffc3}\u{10ffaa}");
+        assert!(equal_fold(&capital, &lower));
+        assert!(lowercase_equal(&capital, &lower));
+        assert!(!equal_fold(&capital, &different));
+        assert!(!lowercase_equal(&capital, &different));
+    }
 }

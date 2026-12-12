@@ -973,7 +973,7 @@ pub(super) fn max_allowed_packet(
 /// Shared by `character_set_results`, `character_set_client`, `character_set_connection`, `character_set_database`, `character_set_filesystem`, `character_set_server`.
 pub(super) fn character_set_results(
     def: &SysVarDef,
-    validated: Validated,
+    mut validated: Validated,
     original: &str,
     scope: u8,
     lookup: Lookup<'_>,
@@ -987,12 +987,12 @@ pub(super) fn character_set_results(
             &[FormatArg::from(def.name), FormatArg::from("NULL")],
         )));
     }
-    let charset = tidb_charset::get_charset_info(&validated.value)
+    let (charset, _) = tidb_charset::charset::charset_names(&validated.value)
         .map_err(|_| ValidationError::Refused(format!("Unknown charset {}", validated.value)))?;
-    Ok(Validated {
-        value: charset.name,
-        truncated: validated.truncated,
-    })
+    if charset != validated.value {
+        charset.as_ref().clone_into(&mut validated.value);
+    }
+    Ok(validated)
 }
 
 /// Go's mpp_exchange_compression_mode Validation (`sysvar.go:3308`):
