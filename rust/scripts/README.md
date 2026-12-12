@@ -60,6 +60,13 @@ branch's merge-base that changed a Go function a Rust file ports (by its
 Rust files each one touches. Cite the Go SHA in a drift port's commit
 message; that is the port record the report reads.
 
+`go-planner-test-audit.py <go-master-tree>` audits Rust TiDB optimizer test
+parity against Go `pingcap/tidb` master across `pkg/planner/**` `Test*`
+functions, golden `*_out.json` suites/cases, `tests/integrationtest/t/planner/**`
+enrollment, and `Benchmark*` functions. Run `--check` against
+`go-planner-test-audit.baseline` (and `go-planner-test-audit.dispositions.json`
+for verified dead/codegen dispositions); lower the baseline with `--update`.
+
 ## Shared SQL server checks
 
 Both storage engines use the ordinary session and shared catalog. Use:
