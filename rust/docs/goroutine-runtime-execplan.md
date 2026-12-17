@@ -66,6 +66,48 @@ blocks its OS thread) is in the Decision Log and gated by
 
 ## Findings
 
+- 2026-12-17: primitives against Go 1.25 on one machine (2-vCPU x86-64 KVM,
+  `cargo test --release -p tidb-goruntime bench_vs_go -- --ignored
+  --nocapture --test-threads=1` and `go test -bench .` in
+  `scripts/goruntime-bench-vs-go`; medians of 5 interleaved runs, ns/op,
+  before -> after this change, Go): same-worker unbuffered round 353 -> 250
+  (Go 401); yield pair 38 -> 28 (Go 202); uncontended send+recv 30 -> 30
+  (Go 38); contended mutex 15 -> 14 (Go 24); go+WaitGroup 635 -> 388 (Go
+  398); go+join 469 -> 375; spawn_local+join 302 -> 239; cross-worker
+  round 27,833 -> 3,288 (Go 337). Callgrind: a same-worker round went from
+  ~2,080 to ~1,320 instructions. What changed:
+  - a lone `send`/`recv` queues its sudog under the lock its attempt took
+    (Go `chansend`/`chanrecv`) instead of a second lock and the select
+    engine; its sudog skips the `selected` CAS (nothing else can claim it);
+    a completion wakes the owner through the waiter it already holds (no
+    waker clone and drop); a goroutine keeps its own waiter between waits.
+  - goroutine start: `JoinHandle` is one shared slot (was a tokio oneshot
+    plus a flag), the task lives in its scheduler entry (was boxed), the
+    goroutine state box is recycled with its stack (Go's `gfree`).
+  - `WaitGroup` is an atomic counter plus a waiter list taken only at zero
+    with waiters (was a lock and a condvar; then event-listener, which
+    allocated a listener per wait).
+  - `nanotime` reads the TSC on x86-64 where the kernel's clocksource is
+    `tsc` (31 -> 17 ns on the VM; aarch64 already read its counter),
+    calibrated between preemption-checked pairs.
+  - per-turn checks inlined (timers, inject flag); remote wakes find the
+    scheduler through a `const` thread-local; the inject queue is double
+    buffered (taking it left it without capacity: an allocation per remote
+    wake, freed on the other thread).
+  - idle spinning (Go's spinning M), `TIDB_GOROUTINE_IDLE_SPIN_US` (default
+    50, 0 off), at most half the workers: a worker out of goroutines spins
+    in 10 us chunks, giving tokio a turn between them, before parking, so a
+    cross-worker hand-off that comes back within the budget costs no kernel
+    wake. Instrumented: ~2 spins per round find their work and 1-2% of
+    wakes still reach the kernel; the remaining ~1.5 us per hand-off is
+    10-15 dependent cache-line moves between cores (~100 ns each on the VM;
+    the raw two-thread flag round trip is 165 ns). Go is at 350 ns there
+    because it moves the woken goroutine to the waker's P; pinned stacks
+    rule that out, so placement (connections with their helpers) stays the
+    way to keep hand-offs on one worker. Padding `Shared` by writer showed
+    no change and was not kept. Spin time is left out of `busy_permille`.
+    Not yet measured: the CPU the spin adds at low load, on sysbench.
+
 - 2026-12-13: pprof on macOS (Rust's :10180 and Go's alike) attributes
   samples to threads blocked in kevent/condvar waits: process-wide SIGPROF
   goes to whichever thread the kernel picks. Go's own profile showed 90% in
