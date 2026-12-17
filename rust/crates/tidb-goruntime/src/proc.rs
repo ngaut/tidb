@@ -1045,20 +1045,33 @@ pub struct JoinHandle<T> {
 
 /// What a goroutine and its [`JoinHandle`] share: one allocation holding
 /// the result and the joiner's waker (a oneshot channel and a separate
-/// finished flag were two, and the oneshot's own waker bookkeeping).
+/// finished flag were two, and the oneshot's own waker bookkeeping). Each
+/// side writes it once, so a state word orders them with no lock: the
+/// joiner stores its waker before publishing `JOIN_WAITING`, the goroutine
+/// its result before publishing `JOIN_DONE`.
 struct JoinInner<T> {
-    /// The job returned or panicked (`is_finished` reads it unlocked).
+    /// The job returned or panicked (`is_finished` reads it).
     finished: AtomicBool,
-    slot: parking_lot::Mutex<JoinSlot<T>>,
+    state: AtomicU8,
+    /// Written by the goroutine before `JOIN_DONE`, then the joiner's.
+    result: UnsafeCell<Option<std::thread::Result<T>>>,
+    /// Written by the joiner before `JOIN_WAITING`, then read by the
+    /// goroutine once it sees that state.
+    waker: UnsafeCell<Option<Waker>>,
 }
 
-enum JoinSlot<T> {
-    /// Running; the joiner's waker once it waits.
-    Waiting(Option<Waker>),
-    /// The result, until the joiner takes it.
-    Done(std::thread::Result<T>),
-    Taken,
-}
+/// Neither side has written.
+const JOIN_EMPTY: u8 = 0;
+/// The joiner waits, its waker stored.
+const JOIN_WAITING: u8 = 1;
+/// The result is stored.
+const JOIN_DONE: u8 = 2;
+
+// SAFETY: each cell has one writer, published through `state` (see the
+// struct); the result crosses threads, hence `T: Send`.
+unsafe impl<T: Send> Send for JoinInner<T> {}
+// SAFETY: as above.
+unsafe impl<T: Send> Sync for JoinInner<T> {}
 
 /// The goroutine's end of a [`JoinInner`]: dropped without a result (the
 /// job never ran), the joiner sees an error instead of waiting forever.
@@ -1067,22 +1080,17 @@ struct JoinSender<T>(Option<Arc<JoinInner<T>>>);
 impl<T> JoinSender<T> {
     fn send(mut self, result: std::thread::Result<T>, finished: bool) {
         let Some(inner) = self.0.take() else { return };
-        let waker = {
-            let mut slot = inner.slot.lock();
-            if finished {
-                inner.finished.store(true, Ordering::Release);
+        // SAFETY: only this end writes the result, before publishing it.
+        unsafe { *inner.result.get() = Some(result) };
+        if finished {
+            inner.finished.store(true, Ordering::Release);
+        }
+        if inner.state.swap(JOIN_DONE, Ordering::AcqRel) == JOIN_WAITING {
+            // SAFETY: the joiner stored its waker before `JOIN_WAITING` (the
+            // swap acquired it) and does not touch it again.
+            if let Some(waker) = unsafe { (*inner.waker.get()).take() } {
+                waker.wake();
             }
-            match std::mem::replace(&mut *slot, JoinSlot::Done(result)) {
-                JoinSlot::Waiting(waker) => waker,
-                // Unreachable: only this end stores a result.
-                other => {
-                    *slot = other;
-                    None
-                }
-            }
-        };
-        if let Some(waker) = waker {
-            waker.wake();
         }
     }
 }
@@ -1111,20 +1119,25 @@ impl<T> JoinHandle<T> {
     /// The goroutine panicked.
     pub fn join(self) -> std::thread::Result<T> {
         let inner = &*self.inner;
-        block_on(std::future::poll_fn(|cx| {
-            let mut slot = inner.slot.lock();
-            match &mut *slot {
-                JoinSlot::Waiting(waker) => {
-                    if !waker.as_ref().is_some_and(|stored| stored.will_wake(cx.waker())) {
-                        *waker = Some(cx.waker().clone());
-                    }
-                    Poll::Pending
+        // SAFETY (both takes): `JOIN_DONE` was acquired, so the result is
+        // written and the goroutine is done with it.
+        let take = || unsafe { (*inner.result.get()).take() }.expect("a joined goroutine's result");
+        if inner.state.load(Ordering::Acquire) == JOIN_DONE {
+            return take();
+        }
+        block_on(std::future::poll_fn(|cx| match inner.state.load(Ordering::Acquire) {
+            JOIN_DONE => Poll::Ready(take()),
+            // The waker stored once: `block_on` polls with one waker (the
+            // goroutine's, or the thread's), and the goroutine wakes it.
+            JOIN_WAITING => Poll::Pending,
+            _ => {
+                // SAFETY: before `JOIN_WAITING` only this side touches it.
+                unsafe { *inner.waker.get() = Some(cx.waker().clone()) };
+                match inner.state.compare_exchange(JOIN_EMPTY, JOIN_WAITING, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => Poll::Pending,
+                    // Done meanwhile: the goroutine never saw the waker.
+                    Err(_) => Poll::Ready(take()),
                 }
-                JoinSlot::Done(_) => match std::mem::replace(&mut *slot, JoinSlot::Taken) {
-                    JoinSlot::Done(result) => Poll::Ready(result),
-                    _ => unreachable!("the slot held a result"),
-                },
-                JoinSlot::Taken => unreachable!("a join handle is joined once"),
             }
         }))
     }
@@ -1135,7 +1148,12 @@ where
     F: FnOnce() -> T + 'static,
     T: 'static,
 {
-    let inner = Arc::new(JoinInner { finished: AtomicBool::new(false), slot: parking_lot::Mutex::new(JoinSlot::Waiting(None)) });
+    let inner = Arc::new(JoinInner {
+        finished: AtomicBool::new(false),
+        state: AtomicU8::new(JOIN_EMPTY),
+        result: UnsafeCell::new(None),
+        waker: UnsafeCell::new(None),
+    });
     let sender = JoinSender(Some(Arc::clone(&inner)));
     let job = move || {
         // A panic ends the goroutine, not its worker: the payload goes to
@@ -1153,6 +1171,12 @@ struct Shared {
     inject: Mutex<VecDeque<Inject>>,
     /// Whether `inject` may hold entries (read without its lock).
     injected: AtomicBool,
+    /// Go's `runq` push from another P, lock-free: goroutines woken from
+    /// other threads, as an intrusive stack of `Arc<G>`s (through
+    /// `G::next_wake`) that the owner takes whole. A remote wake is one CAS
+    /// here; through `inject` it was a lock, a deque push into a buffer and
+    /// a flag, each a cache line the owner then pulled back.
+    wakes: AtomicPtr<G>,
     /// Live goroutines [`spawn`] placed here.
     placed: AtomicUsize,
     /// The share of the last ~10 ms the worker spent running goroutines, in
@@ -1654,6 +1678,8 @@ struct G {
     /// A wake from another thread is queued on the worker's inject queue
     /// and not yet seen (coalesces further remote wakes).
     notified: AtomicBool,
+    /// The next entry while on a worker's `wakes` stack.
+    next_wake: AtomicPtr<G>,
     /// The scheduling class ([`Priority`]); written on the owning thread.
     priority: AtomicU8,
     /// A wake from another thread does not wake the parked worker
@@ -1686,6 +1712,7 @@ impl G {
         let g = Arc::new(Self {
             state: UnsafeCell::new(G_QUEUED),
             notified: AtomicBool::new(false),
+            next_wake: AtomicPtr::new(std::ptr::null_mut()),
             priority: AtomicU8::new(priority),
             deferred: AtomicBool::new(false),
             woken_at: AtomicU64::new(0),
@@ -1774,7 +1801,8 @@ impl Wake for G {
             if self.deferred.load(Ordering::Relaxed) {
                 self.shared.inject_deferred(Inject::Wake(Arc::clone(self)));
             } else {
-                self.shared.inject(Inject::Wake(Arc::clone(self)));
+                self.shared.push_wake(Arc::clone(self));
+                self.shared.wake_worker();
             }
         }
     }
@@ -1787,6 +1815,28 @@ enum Inject {
 }
 
 impl Shared {
+    /// Pushes a goroutine woken from another thread on `wakes` (its
+    /// `notified` swap admits one entry per goroutine at a time).
+    fn push_wake(&self, g: Arc<G>) {
+        let g = Arc::into_raw(g).cast_mut();
+        let mut head = self.wakes.load(Ordering::Relaxed);
+        loop {
+            // SAFETY: `g` is a live entry this side owns until the push
+            // lands; only the pusher writes `next_wake` before then.
+            unsafe { (*g).next_wake.store(head, Ordering::Relaxed) };
+            match self.wakes.compare_exchange_weak(head, g, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(current) => head = current,
+            }
+        }
+    }
+
+    /// Whether a remote wake or inject entry waits (read without locks).
+    #[inline]
+    fn has_injected(&self) -> bool {
+        self.injected.load(Ordering::Acquire) || !self.wakes.load(Ordering::Acquire).is_null()
+    }
+
     fn inject(&self, entry: Inject) {
         self.inject.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(entry);
         self.injected.store(true, Ordering::Release);
@@ -2063,7 +2113,7 @@ impl LocalSched {
         let chunk_end = end.min(now.saturating_add(SPIN_CHUNK_NS));
         let mut clock = now;
         let found = loop {
-            if self.shared.injected.load(Ordering::Acquire) || self.shared.runq_len.load(Ordering::Relaxed) != 0 {
+            if self.shared.has_injected() || self.shared.runq_len.load(Ordering::Relaxed) != 0 {
                 break true;
             }
             clock = nanotime();
@@ -2086,8 +2136,42 @@ impl LocalSched {
     /// (inlined to its flag check: most turns find it empty).
     #[inline]
     fn drain_inject(&self) {
+        // Acquire, as `injected`'s: on arm64 an acquire load stays after the
+        // root poll's SeqCst clearing of `Parking::pending`, where a relaxed
+        // one could be read before it and miss a wake that saw `pending` set.
+        if !self.shared.wakes.load(Ordering::Acquire).is_null() {
+            self.drain_wakes();
+        }
         if self.shared.injected.load(Ordering::Acquire) {
             self.drain_injected();
+        }
+    }
+
+    /// Queues the goroutines woken from other threads, oldest first.
+    #[inline(never)]
+    fn drain_wakes(&self) {
+        let mut taken = self.shared.wakes.swap(std::ptr::null_mut(), Ordering::Acquire);
+        // The stack holds the newest first: reverse it.
+        let mut oldest_first: *mut G = std::ptr::null_mut();
+        while !taken.is_null() {
+            // SAFETY: each entry is an `Arc<G>` `push_wake` leaked onto the
+            // stack, now this side's alone; the swap's acquire saw its
+            // `next_wake`.
+            let next = unsafe { (*taken).next_wake.load(Ordering::Relaxed) };
+            unsafe { (*taken).next_wake.store(oldest_first, Ordering::Relaxed) };
+            oldest_first = taken;
+            taken = next;
+        }
+        while !oldest_first.is_null() {
+            // SAFETY: as above; the `Arc` comes back once.
+            let g = unsafe { Arc::from_raw(oldest_first) };
+            oldest_first = g.next_wake.swap(std::ptr::null_mut(), Ordering::Relaxed);
+            // Cleared first: a remote wake from here on pushes again.
+            g.notified.store(false, Ordering::Release);
+            if g.state() == G_IDLE {
+                g.set_state(G_QUEUED);
+                self.push(g);
+            }
         }
     }
 
@@ -2281,7 +2365,7 @@ pub(crate) fn can_spin() -> bool {
             // SAFETY: owner-only and a leaf read; the caller is the running
             // goroutine on this worker.
             let idle_queues = unsafe { (*sched.queues.get()).iter().all(VecDeque::is_empty) && (*sched.runnext.get()).is_none() };
-            idle_queues && sched.shared.runq_len.load(Ordering::Relaxed) == 0 && !sched.shared.injected.load(Ordering::Relaxed)
+            idle_queues && sched.shared.runq_len.load(Ordering::Relaxed) == 0 && !sched.shared.has_injected()
         })
     })
 }
@@ -2457,6 +2541,7 @@ fn workers() -> &'static Workers {
                 let shared = Arc::new(Shared {
                     inject: Mutex::new(VecDeque::new()),
                     injected: AtomicBool::new(false),
+                    wakes: AtomicPtr::new(std::ptr::null_mut()),
                     placed: AtomicUsize::new(0),
                     busy_permille: AtomicU32::new(0),
                     spun_ns: AtomicU64::new(0),
@@ -2667,7 +2752,7 @@ fn sysmon(workers: &[Arc<Shared>]) {
             // goroutines queued behind it.
             shared.wake_thief(nanotime());
             // A deferred wake (`defer_remote_wakes`) waits at most a period.
-            if shared.injected.load(Ordering::Acquire) && !deferred_wakes_held() {
+            if shared.has_injected() && !deferred_wakes_held() {
                 shared.wake_worker();
             }
             let off_cpu = used.is_some_and(|used| u128::from(used) * 10 < wall.as_nanos());

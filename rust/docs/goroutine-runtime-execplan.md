@@ -107,6 +107,14 @@ blocks its OS thread) is in the Decision Log and gated by
     way to keep hand-offs on one worker. Padding `Shared` by writer showed
     no change and was not kept. Spin time is left out of `busy_permille`.
     Not yet measured: the CPU the spin adds at low load, on sysbench.
+  - then: remote wakes push onto a lock-free intrusive stack per worker
+    (one CAS; the mutex-guarded inject queue keeps spawns and deferred
+    wakes), and the join handle's slot is a state word instead of a lock:
+    cross-worker round 3,578 -> 2,454, spawn_local+join 257 -> 217, others
+    within noise (medians of 5 interleaved runs). Tried and dropped, no
+    measurable change: inlining the channel's locked helpers (1,073 ->
+    1,078 instructions a round), reading `Parking::pending` before
+    swapping it on a remote wake.
 
 - 2026-12-13: pprof on macOS (Rust's :10180 and Go's alike) attributes
   samples to threads blocked in kevent/condvar waits: process-wide SIGPROF
