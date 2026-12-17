@@ -381,6 +381,12 @@ fn task(job: impl FnOnce() + 'static, stack_bytes: usize, spawned_at: &'static L
             running.yielded.set(false);
             running.stack = bounds;
             debug_assert!(running.locals.borrow().is_empty() && running.entered.borrow().is_empty());
+            debug_assert!({
+                let waiter = running.waiter.take();
+                let empty = waiter.is_none();
+                running.waiter.set(waiter);
+                empty
+            });
             running
         }
         None => Box::new(Running {
@@ -1280,15 +1286,19 @@ pub fn nanotime() -> u64 {
         .saturating_add(u64::try_from((u128::from(ticks) * scale) >> 32).unwrap_or(u64::MAX))
 }
 
-/// Go `nanotime` on x86-64: the time-stamp counter read directly
-/// (`rdtsc`, ~7 ns) where the kernel itself keeps time by it, scaled by a
-/// rate measured against [`std::time::Instant`] once; `Instant::now` goes
-/// through the vDSO's `clock_gettime` (~30 ns on a VM) on every resume,
-/// spawn and spin check. The kernel's own choice is the test: it runs on
-/// the `tsc` clocksource only when the counter is invariant and in step
-/// across CPUs, which is what a monotonic clock read on any worker needs.
-/// Elsewhere (another clocksource, no invariant TSC) it is `Instant`-based.
-#[cfg(target_arch = "x86_64")]
+/// Go `nanotime` on x86-64 Linux: the time-stamp counter read directly
+/// (`rdtsc`), where the kernel itself keeps time by it, scaled by a rate
+/// measured against [`std::time::Instant`] once: 17 ns a read on a 2-vCPU
+/// KVM guest, where `Instant::now` (the vDSO's `clock_gettime`, on every
+/// resume, spawn and spin check) took 31. The kernel's own choice is the
+/// test: it runs on the `tsc` clocksource only when the counter is
+/// invariant and in step across CPUs, which a monotonic clock read on any
+/// worker needs. Elsewhere (another clocksource, no invariant TSC, `rdtsc`
+/// disabled for the process, `TIDB_GOROUTINE_NO_TSC` set) it is
+/// `Instant`-based. The rate is measured once, so a guest live-migrated to
+/// a host of another TSC rate without TSC scaling would drift; the kernel
+/// leaves the `tsc` clocksource there too.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub fn nanotime() -> u64 {
     match tsc::clock() {
         Some(clock) => clock.now(),
@@ -1296,7 +1306,7 @@ pub fn nanotime() -> u64 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 mod tsc {
     use std::sync::OnceLock;
 
@@ -1319,8 +1329,8 @@ mod tsc {
 
     #[inline]
     fn read() -> u64 {
-        // SAFETY: `rdtsc` is available on every x86-64 CPU and readable in
-        // user mode on Linux (CR4.TSD is clear), which `clock` checked.
+        // SAFETY: `rdtsc` exists on every x86-64 CPU; `trusted` checked it
+        // is enabled for this process (`PR_GET_TSC`) before any read.
         unsafe { std::arch::x86_64::_rdtsc() }
     }
 
@@ -1336,7 +1346,15 @@ mod tsc {
         let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") else { return false };
         let flags = cpuinfo.lines().find(|line| line.starts_with("flags")).unwrap_or_default();
         let has = |flag: &str| flags.split_whitespace().any(|word| word == flag);
-        has("constant_tsc") && has("nonstop_tsc")
+        if !(has("constant_tsc") && has("nonstop_tsc")) {
+            return false;
+        }
+        // A process (a sandbox's seccomp profile, `prctl(PR_SET_TSC)`) may
+        // make `rdtsc` fault instead.
+        let mut state: libc::c_int = 0;
+        // SAFETY: PR_GET_TSC writes one int through the pointer given.
+        let got = unsafe { libc::prctl(libc::PR_GET_TSC, std::ptr::from_mut(&mut state)) };
+        got == 0 && state == libc::PR_TSC_ENABLE
     }
 
     /// One TSC reading paired with an `Instant` one: the `Instant` read is
@@ -1386,8 +1404,8 @@ mod tsc {
     }
 }
 
-/// Go `nanotime` ([`std::time::Instant`]-based off aarch64 and x86-64).
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+/// Go `nanotime` ([`std::time::Instant`]-based off aarch64 and x86-64 Linux).
+#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_os = "linux"))))]
 pub fn nanotime() -> u64 {
     instant_nanotime()
 }
@@ -1646,13 +1664,7 @@ fn idle_spin_ns() -> u64 {
 /// Go's `sched.nmspinning` limit: at most half the workers (and at least
 /// one) spin at a time.
 fn max_spinning() -> usize {
-    static MAX: OnceLock<usize> = OnceLock::new();
-    *MAX.get_or_init(|| {
-        std::env::var("TIDB_GOROUTINE_MAX_SPINNING")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .unwrap_or_else(|| (gomaxprocs() / 2).max(1))
-    })
+    (gomaxprocs() / 2).max(1)
 }
 
 /// What an idle worker's spin found ([`LocalSched::spin_for_work`]).

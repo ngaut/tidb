@@ -13,8 +13,8 @@
 // limitations under the License.
 
 //! The runtime's primitives measured the way Go's `testing.B` measures its
-//! own (`scripts/goruntime-bench-vs-go/main_test.go` holds the Go side), so
-//! one machine compares the two. Run with
+//! own (`docs/goroutine-runtime-execplan.md` holds the Go side), so one
+//! machine compares the two. Run with
 //! `cargo test --release -p tidb-goruntime bench_vs_go -- --ignored --nocapture --test-threads=1`.
 
 use std::sync::atomic::{AtomicU64, Ordering};

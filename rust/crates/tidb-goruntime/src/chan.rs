@@ -129,11 +129,10 @@ impl Waiter {
         let Some(waiter) = crate::proc::keep_goroutine_waiter(self) else { return };
         // The waker stays: the next wait on this thread is often the same
         // goroutine's, and `will_wake` then skips the clone.
-        let this = waiter;
         WAITERS.with(|cache| {
             let mut cache = cache.borrow_mut();
             if cache.len() < 16 {
-                cache.push(this);
+                cache.push(waiter);
             }
         });
     }

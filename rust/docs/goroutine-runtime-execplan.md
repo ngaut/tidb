@@ -68,8 +68,10 @@ blocks its OS thread) is in the Decision Log and gated by
 
 - 2026-12-17: primitives against Go 1.25 on one machine (2-vCPU x86-64 KVM,
   `cargo test --release -p tidb-goruntime bench_vs_go -- --ignored
-  --nocapture --test-threads=1` and `go test -bench .` in
-  `scripts/goruntime-bench-vs-go`; medians of 5 interleaved runs, ns/op,
+  --nocapture --test-threads=1`, and the Go side below run with
+  `go test -bench . -benchtime 2000000x` in a scratch module (kept out of
+  the tree: a Go file here would need Bazel metadata); medians of 5
+  interleaved runs, ns/op,
   before -> after this change, Go): same-worker unbuffered round 353 -> 250
   (Go 401); yield pair 38 -> 28 (Go 202); uncontended send+recv 30 -> 30
   (Go 38); contended mutex 15 -> 14 (Go 24); go+WaitGroup 635 -> 388 (Go
@@ -87,9 +89,10 @@ blocks its OS thread) is in the Decision Log and gated by
   - `WaitGroup` is an atomic counter plus a waiter list taken only at zero
     with waiters (was a lock and a condvar; then event-listener, which
     allocated a listener per wait).
-  - `nanotime` reads the TSC on x86-64 where the kernel's clocksource is
-    `tsc` (31 -> 17 ns on the VM; aarch64 already read its counter),
-    calibrated between preemption-checked pairs.
+  - `nanotime` reads the TSC on x86-64 Linux where the kernel's
+    clocksource is `tsc` and `rdtsc` is enabled for the process (31 -> 17
+    ns on the VM; aarch64 already read its counter), calibrated between
+    preemption-checked pairs; `TIDB_GOROUTINE_NO_TSC` turns it off.
   - per-turn checks inlined (timers, inject flag); remote wakes find the
     scheduler through a `const` thread-local; the inject queue is double
     buffered (taking it left it without capacity: an allocation per remote
@@ -115,6 +118,110 @@ blocks its OS thread) is in the Decision Log and gated by
     measurable change: inlining the channel's locked helpers (1,073 ->
     1,078 instructions a round), reading `Parking::pending` before
     swapping it on a remote wake.
+
+  The Go side (`main_test.go`, with `go.mod` naming any module):
+
+  ```go
+  package goruntimebench
+
+  import (
+  	"runtime"
+  	"sync"
+  	"testing"
+  )
+
+  // Same-P unbuffered ping-pong round (two goroutines, GOMAXPROCS=1).
+  func BenchmarkSamePPingPong(b *testing.B) {
+  	prev := runtime.GOMAXPROCS(1)
+  	defer runtime.GOMAXPROCS(prev)
+  	a, c := make(chan int), make(chan int)
+  	go func() {
+  		for v := range a {
+  			c <- v
+  		}
+  	}()
+  	b.ResetTimer()
+  	for i := 0; i < b.N; i++ {
+  		a <- i
+  		<-c
+  	}
+  	close(a)
+  }
+
+  // Two goroutines on one P alternating Gosched.
+  func BenchmarkSamePYield(b *testing.B) {
+  	prev := runtime.GOMAXPROCS(1)
+  	defer runtime.GOMAXPROCS(prev)
+  	done := make(chan struct{})
+  	n := b.N
+  	go func() {
+  		for i := 0; i < n; i++ {
+  			runtime.Gosched()
+  		}
+  		close(done)
+  	}()
+  	b.ResetTimer()
+  	for i := 0; i < n; i++ {
+  		runtime.Gosched()
+  	}
+  	<-done
+  }
+
+  // Uncontended buffered send+recv on one goroutine.
+  func BenchmarkUncontendedSendRecv(b *testing.B) {
+  	ch := make(chan int, 1024)
+  	for i := 0; i < b.N; i++ {
+  		ch <- i
+  		<-ch
+  	}
+  }
+
+  // go + join (WaitGroup) of an empty goroutine.
+  func BenchmarkSpawnJoin(b *testing.B) {
+  	var wg sync.WaitGroup
+  	for i := 0; i < b.N; i++ {
+  		wg.Add(1)
+  		go func() { wg.Done() }()
+  		wg.Wait()
+  	}
+  }
+
+  // Contended Mutex across goroutines on all Ps.
+  func BenchmarkMutexContended(b *testing.B) {
+  	var mu sync.Mutex
+  	x := 0
+  	b.RunParallel(func(pb *testing.PB) {
+  		for pb.Next() {
+  			mu.Lock()
+  			x++
+  			mu.Unlock()
+  		}
+  	})
+  }
+
+  // Unbuffered ping-pong round between goroutines free to run on any P
+  // (GOMAXPROCS = cores), the counterpart of a cross-worker hand-off.
+  func BenchmarkCrossPPingPong(b *testing.B) {
+  	a, c := make(chan int), make(chan int)
+  	go func() {
+  		for v := range a {
+  			c <- v
+  		}
+  	}()
+  	done := make(chan struct{})
+  	n := b.N
+  	b.ResetTimer()
+  	go func() {
+  		for i := 0; i < n; i++ {
+  			a <- i
+  			<-c
+  		}
+  		close(done)
+  	}()
+  	<-done
+  	close(a)
+  }
+  ```
 
 - 2026-12-13: pprof on macOS (Rust's :10180 and Go's alike) attributes
   samples to threads blocked in kevent/condvar waits: process-wide SIGPROF
