@@ -609,9 +609,11 @@ impl InfoCache {
                     schema.uses_infoschema_v2() == use_v2 && self.shares_v2_data(schema)
                 })
             {
-                return Ok(ReloadedCatalog::Cached {
-                    catalog: (*found).clone(),
-                });
+                let mut catalog = (*found).clone();
+                if catalog.is_v2() {
+                    catalog.set_schema_ts(snapshot.start_ts());
+                }
+                return Ok(ReloadedCatalog::Cached { catalog });
             }
         }
         let reloaded = if changed {

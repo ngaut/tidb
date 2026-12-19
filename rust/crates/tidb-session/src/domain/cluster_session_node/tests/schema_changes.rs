@@ -1190,3 +1190,72 @@ fn a_missing_ddl_table_is_masked_only_for_an_account_holding_nothing() {
         (1146, "Table 'app.Missing' doesn't exist")
     );
 }
+
+/// Periodic catalog reloads refresh the published InfoSchemaV2 reader's
+/// timestamp (`refresh_snapshot_ts`) without advancing `schema_meta_version`.
+/// A long-lived session must pick up the refreshed timestamp on its next
+/// statement so `InfoSchemaV2::keep_alive()` does not keep reporting the
+/// last DDL's stale timestamp into `recent_min_ts` and block cluster GC.
+#[test]
+fn session_picks_up_refreshed_v2_schema_ts_without_version_change() {
+    struct EmptyLoader;
+    impl tidb_infoschema::infoschema_v2::TableLoader for EmptyLoader {
+        fn load_table(
+            &self,
+            _: i64,
+            _: i64,
+            _: u64,
+        ) -> Result<
+            tidb_infoschema::infoschema_v2::CachedTable,
+            tidb_infoschema::cluster_catalog::ClusterCatalogError,
+        > {
+            panic!("empty loader")
+        }
+        fn list_tables(
+            &self,
+            _: i64,
+            _: u64,
+        ) -> Result<
+            Vec<tidb_model::GoShared<tidb_model::TableInfo>>,
+            tidb_infoschema::cluster_catalog::ClusterCatalogError,
+        > {
+            Ok(vec![])
+        }
+    }
+
+    let (mut session, node) = open_session();
+    let ts = |secs_ago: u64| {
+        tikv_client::oracle::go_time_to_ts(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(secs_ago),
+        )
+    };
+    let (now, ts_old, ts_new) = (ts(0), ts(60), ts(5));
+    let data = node.catalog.data.clone();
+    node.catalog.install_schema_builder(Box::new(move |loaded, _, _| {
+        let mut schema = loaded.metadata_copy();
+        schema.set_schema_ts(ts_old);
+        schema.set_schema_commit_ts(ts_old);
+        schema.init_with_db_infos_v2(data.clone(), Arc::new(EmptyLoader), 1024);
+        schema
+    }));
+    // Pick up the newly installed V2 schema at `ts_old`.
+    let version = node.catalog.latest_schema_meta_version();
+    let mut bumped = (*node.catalog.get_latest()).clone();
+    bumped.set_schema_meta_version(version + 1);
+    node.catalog.upsert(bumped);
+    session.node_conn().rebuild_catalog_if_stale();
+    assert_eq!(session.node_conn().session.info_schema.as_ref().unwrap().schema_ts(), ts_old);
+
+    // Periodic reload with no DDL advances `schema_ts` without moving `schema_meta_version`.
+    node.catalog.refresh_snapshot_ts(ts_new);
+    assert_eq!(node.catalog.latest_schema_meta_version(), version + 1);
+    assert_eq!(node.catalog.get_latest().schema_ts(), ts_new);
+
+    // Next statement on the same connection must observe `ts_new`, not `ts_old`.
+    node.catalog.get_and_reset_recent_info_schema_ts(now);
+    session.node_conn().rebuild_catalog_if_stale();
+    let active_is = session.node_conn().session.info_schema.as_ref().unwrap().clone();
+    assert_eq!(active_is.schema_ts(), ts_new);
+    active_is.v2().unwrap().schema_table_infos("absent").unwrap();
+    assert_eq!(node.catalog.get_and_reset_recent_info_schema_ts(now), ts_new);
+}
