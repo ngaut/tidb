@@ -585,3 +585,45 @@ fn a_double_array_mv_index_keeps_the_json_recheck() {
         );
     }
 }
+
+/// Regression for schrddl-sql Error 8141 (`assertion: Exist`): a pruned DELETE
+/// whose child is an IndexMerge over non-MV indexes must still resolve virtual
+/// generated column expressions on the IndexMergeReader's own schema so
+/// FinalTableReader evaluates `cast(col_93 as binary(64) array)` from `col_93`
+/// instead of reading the NULL virtual-column slot.
+#[test]
+fn delete_via_index_merge_preserves_multi_valued_index_virtual_column() {
+    let mut session = Session::new();
+    for sql in [
+        "create table t_mv_del (
+            col_90 tinyint unsigned default null,
+            col_91 float default '1104.8379',
+            col_92 double not null default '2179.8849469906486',
+            col_93 json not null,
+            key idx_21 (col_90, col_91, (cast(col_93 as binary(64) array))),
+            key idx_22 (col_91, col_92),
+            key idx_24 (col_90)
+        )",
+        "insert into t_mv_del values
+            (0, 6261.1196, 1811.142, '[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]'),
+            (175, 2882.9583, 2009.149, '[\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"]')",
+        "set @@tidb_txn_assertion_level = 'STRICT'",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let explain = row_text(session.run(
+        "explain delete /*+ use_index_merge(t_mv_del, idx_22, idx_24) */ from t_mv_del where col_91 between 1 and 2 or col_90 < 1",
+    ));
+    assert!(
+        explain.iter().any(|row| row[0].contains("IndexMerge")),
+        "expected IndexMerge plan, got {explain:?}"
+    );
+    session
+        .run("delete /*+ use_index_merge(t_mv_del, idx_22, idx_24) */ from t_mv_del where col_91 between 1 and 2 or col_90 < 1")
+        .unwrap();
+    session.run("admin check table t_mv_del").unwrap();
+    assert_eq!(
+        row_text(session.run("select col_90 from t_mv_del order by col_90")),
+        vec![vec!["175"]]
+    );
+}
