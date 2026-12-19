@@ -4417,3 +4417,68 @@ fn plan_cache_skips_when_partition_predicate_simplification_folds_parameters() {
     expected2.sort();
     assert_eq!(actual2, expected2, "DNF-branch prepared execution must match direct query");
 }
+
+/// Regression for BUG-62 (`schrddl-sql` `Error 1105: a physical merge key is
+/// absent on the left`): after `resolve_indices` binds `Column.index`,
+/// `post_optimize::eliminate_physical_projection` can drop a strict positional
+/// identity projection whose output schema has new `unique_id`s (e.g., an
+/// aliased derived table `SELECT lower(c) AS r0, c AS r1, c AS r2 FROM t
+/// ORDER BY r0, r1, r2` joined on `r1`). `join_key_offsets` and
+/// `join_output_offsets` in `physical_builder` must fall back to the bound
+/// `Column.index` (just like `resolve_by_identity_or_bound_position` and Go's
+/// `executorBuilder`) instead of failing when the eliminated alias `unique_id`
+/// is no longer in the child schema.
+#[test]
+fn join_over_eliminated_alias_projection_uses_bound_key_and_output_positions() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(7935)).unwrap();
+    for sql in [
+        "USE test",
+        "CREATE TABLE tf77 (col_2 INT, col_6 VARCHAR(64), KEY(col_6))",
+        "CREATE TABLE t819 (col_42 VARCHAR(64), KEY idx_15 (col_42))",
+        "INSERT INTO tf77 VALUES (10, 'abc'), (20, 'def')",
+        "INSERT INTO t819 VALUES ('abc'), ('def')",
+    ] {
+        session.node_conn().execute_write(sql).unwrap();
+    }
+    for hint in ["HASH_JOIN(st_29)", "MERGE_JOIN(st_29)", "INL_JOIN(st_29)"] {
+        let sql = format!(
+            "SELECT /*+ {hint} */ tf77.col_2 AS r0, st_29.r1 \
+             FROM tf77 \
+             JOIN ( \
+               SELECT /*+ USE_INDEX(t819, idx_15) */ \
+                 lower(t819.col_42) AS r0, \
+                 t819.col_42 AS r1, \
+                 t819.col_42 AS r2 \
+               FROM t819 \
+               ORDER BY r0, r1, r2 \
+             ) st_29 ON tf77.col_6 = st_29.r1 \
+             WHERE st_29.r0 IS NULL OR st_29.r0 IN ('abc', 'xyz')"
+        );
+        let got = displayed(rows(&mut session, &sql));
+        assert_eq!(got, vec![vec!["10", "abc"]], "hint={hint}");
+    }
+    // Also test JSON column join matching schrddl-sql's exact shape.
+    for sql in [
+        "CREATE TABLE tf_json (col_2 INT, col_6 JSON)",
+        "CREATE TABLE t_json (col_42 JSON, KEY idx_j ((CAST(col_42 AS UNSIGNED ARRAY))))",
+        "INSERT INTO tf_json VALUES (42, '[16715594238101221357]')",
+        "INSERT INTO t_json VALUES ('[16715594238101221357]')",
+    ] {
+        session.node_conn().execute_write(sql).unwrap();
+    }
+    let json_sql = "SELECT /*+ INL_JOIN(st_29) */ tf_json.col_2 AS r0 \
+        FROM tf_json \
+        JOIN ( \
+          SELECT /*+ USE_INDEX(t_json, idx_j) */ \
+            lower(t_json.col_42) AS r0, \
+            t_json.col_42 AS r1, \
+            t_json.col_42 AS r2 \
+          FROM t_json \
+          WHERE NOT(NOT(JSON_CONTAINS(t_json.col_42, '16715594238101221357'))) \
+          ORDER BY r0, r1, r2 \
+        ) st_29 ON tf_json.col_6 = st_29.r1 \
+        WHERE ISNULL(st_29.r0) OR st_29.r0 IN ('[16715594238101221357]', 'other')";
+    let got = displayed(rows(&mut session, json_sql));
+    assert_eq!(got, vec![vec!["42"]]);
+}

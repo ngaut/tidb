@@ -2115,6 +2115,20 @@ fn join_equality_with_collation(
     resolve_expression(expression, schema)
 }
 
+fn column_offset_by_identity_or_bound_position(
+    column: &Column,
+    schema: &Schema,
+) -> Option<usize> {
+    let at = schema.column_index(column);
+    if at >= 0 {
+        Some(at as usize)
+    } else {
+        usize::try_from(column.index)
+            .ok()
+            .filter(|&at| at < schema.len())
+    }
+}
+
 fn join_output_offsets(
     output_schema: &Schema,
     left_schema: &Schema,
@@ -2135,6 +2149,16 @@ fn join_output_offsets(
                     merged_columns
                         .get(*index)
                         .is_some_and(|column| column.unique_id == output.unique_id)
+                })
+                .or_else(|| {
+                    merged_columns
+                        .iter()
+                        .position(|column| column.unique_id == output.unique_id)
+                })
+                .or_else(|| {
+                    usize::try_from(output.index)
+                        .ok()
+                        .filter(|&index| index < merged_columns.len())
                 })
                 .ok_or_else(|| {
                     DriverError::unsupported(
@@ -2162,15 +2186,13 @@ fn physical_join_output_offsets(
             let mut offsets = schema.columns[..schema.len().saturating_sub(1)]
                 .iter()
                 .map(|output| {
-                    left_schema
-                        .columns
-                        .iter()
-                        .position(|column| column.unique_id == output.unique_id)
-                        .ok_or_else(|| {
+                    column_offset_by_identity_or_bound_position(output, left_schema).ok_or_else(
+                        || {
                             DriverError::unsupported(
                                 "semi join output is absent from its outer schema",
                             )
-                        })
+                        },
+                    )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             offsets.push(left_schema.len());
@@ -4149,17 +4171,11 @@ fn join_key_offsets(
         .iter()
         .zip(right_keys)
         .map(|(left_key, right_key)| {
-            let left = left_schema
-                .columns
-                .iter()
-                .position(|column| column.unique_id == left_key.unique_id)
+            let left = column_offset_by_identity_or_bound_position(left_key, left_schema)
                 .ok_or_else(|| {
                     DriverError::unsupported("a physical merge key is absent on the left")
                 })?;
-            let right = right_schema
-                .columns
-                .iter()
-                .position(|column| column.unique_id == right_key.unique_id)
+            let right = column_offset_by_identity_or_bound_position(right_key, right_schema)
                 .ok_or_else(|| {
                     DriverError::unsupported("a physical merge key is absent on the right")
                 })?;
