@@ -1853,6 +1853,14 @@ impl SessionExtendedInfoSchema {
         self.schema_mut().schema_ts = ts;
         if let Some(v2) = &mut self.schema_mut().v2 {
             v2.ts = ts;
+            // `latest_index_schema` and `planner_view` memoize cloned
+            // `InfoSchemaV2` handles (`lazy`, `codec.lazy`, and
+            // `PlannerSchemaView.shared_lazy`). Drop both so a refreshed
+            // snapshot TS (Go `CloneAndUpdateTS`) never keeps calling
+            // `keep_alive()` with the stale DDL-time timestamp and pinning
+            // cluster GC `minstartts`.
+            self.schema_mut().latest_index_schema.take();
+            self.planner_view = Arc::default();
         }
         let mut cache = self.schema.masking_policies.clone_for_builder();
         cache.set_snapshot_ts(ts);
