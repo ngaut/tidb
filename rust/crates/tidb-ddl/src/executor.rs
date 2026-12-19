@@ -1571,7 +1571,7 @@ pub(super) fn recover_table<S: StoreClient>(
         .map(|path| split_name(path, current_db, "table"))
         .transpose()
         .map_err(|e| SqlQueryError::from(e.to_mysql_error()))?;
-    executor.with_meta(context.as_ref(), |snapshot, _, _| {
+    executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
         let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
         let safe_point = crate::cluster_ddl::recover_table::get_gc_safe_point(
             executor.scheduler.session_pool.as_ref(),
@@ -1590,7 +1590,12 @@ pub(super) fn recover_table<S: StoreClient>(
             safe_point,
             &at,
         )?;
-        Ok(Some(AddIndexSubmission::Job(Box::new(job), Vec::new())))
+        crate::cluster_ddl::submit_built_job(
+            snapshot,
+            Some(AddIndexSubmission::Job(Box::new(job), Vec::new())),
+            start_ts,
+            upgrading,
+        )
     })
 }
 
@@ -1603,7 +1608,7 @@ pub(super) fn recover_schema<S: StoreClient>(
     context: &DdlContext,
 ) -> Result<ClusterDdlReport, SqlQueryError> {
     let _ = current_db;
-    executor.with_meta(context.as_ref(), |snapshot, _, _| {
+    executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
         let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
         let safe_point = crate::cluster_ddl::recover_table::get_gc_safe_point(
             executor.scheduler.session_pool.as_ref(),
@@ -1620,7 +1625,12 @@ pub(super) fn recover_schema<S: StoreClient>(
             safe_point,
             &at,
         )?;
-        Ok(Some(AddIndexSubmission::Job(Box::new(job), Vec::new())))
+        crate::cluster_ddl::submit_built_job(
+            snapshot,
+            Some(AddIndexSubmission::Job(Box::new(job), Vec::new())),
+            start_ts,
+            upgrading,
+        )
     })
 }
 
