@@ -511,57 +511,127 @@ impl SessionExtendedInfoSchema {
     ) {
         let version = self.schema_meta_version();
         data.table_cache.set_capacity(capacity);
-        let origin = self.v2_origin.take().filter(|origin| Arc::ptr_eq(&origin.source.data, &data));
+        let origin = self.v2_origin.take();
+        // A diff-staged schema carries only the tables touched by its diffs
+        // (no `table_name2id`). Always apply its diffs onto its origin's `Data`
+        // rather than falling through to `reset_before_full_load` on another
+        // `Data`, which would tombstone every untouched table.
+        let data = match &origin {
+            Some(origin) => Arc::clone(&origin.source.data),
+            None => data,
+        };
         if let Some(origin) = &origin {
             let mut origin = (**origin).clone();
             for (version, image) in std::mem::take(&mut self.v2_steps) { origin.apply_image(&data, version, image); }
             origin.apply_image(&data, version, self.stored_schemas());
-        } else { data.reset_before_full_load(version); self.v2_steps.clear(); }
-        for database in self.stored_schemas() {
-            let db = database.read();
-            if origin.is_none() { data.add_db(version, db.clone()); }
-            if origin.is_none() {
-                if let Some(names) = &db.table_name2id {
-                    for (name, id) in names.read().iter() {
-                        data.add_table_item(infoschema_v2::TableItem { db_name: db.name.clone(), db_id: db.id,
-                            table_name: tidb_ast::CiString::new(name), table_id: *id, schema_version: version });
+        } else {
+            self.v2_steps.clear();
+            let mut foreign_keys_present = false;
+            let mut table_locks_present = false;
+            let mut table_modes_present = false;
+            data.apply_full_load(version, |writer| {
+                for database in self.stored_schemas() {
+                    let db = database.read();
+                    writer.add_db(version, db.clone());
+                    if let Some(names) = &db.table_name2id {
+                        for (name, id) in names.read().iter() {
+                            writer.add_table_item(infoschema_v2::TableItem {
+                                db_name: db.name.clone(),
+                                db_id: db.id,
+                                table_name: tidb_ast::CiString::new(name),
+                                table_id: *id,
+                                schema_version: version,
+                            });
+                        }
+                    }
+                    for table in db.deprecated_tables.iter_deref() {
+                        let ti = table.read();
+                        foreign_keys_present |= !ti.foreign_keys.is_empty();
+                        table_locks_present |= ti.lock.is_some();
+                        table_modes_present |= ti.mode != tidb_model::TableMode::NORMAL;
+                        writer.add_table_info(
+                            infoschema_v2::TableItem {
+                                db_name: db.name.clone(),
+                                db_id: db.id,
+                                table_name: ti.name.clone(),
+                                table_id: ti.id,
+                                schema_version: version,
+                            },
+                            table.clone(),
+                        );
                     }
                 }
-            }
+                for database in self.schema.databases.values().filter(|db| infoschema_v2::is_special_db(&db.name().go_to_lower())) {
+                    let mut tables = HashMap::new();
+                    for (name, entry) in &database.tables {
+                        if let TableEntry::Kv(table) = entry.as_ref() {
+                            let info = table.meta().clone();
+                            let (tname, tid) = {
+                                let ti = info.read();
+                                (ti.name.clone(), ti.id)
+                            };
+                            writer.add_table_info(
+                                infoschema_v2::TableItem {
+                                    db_name: database.info.read().name.clone(),
+                                    db_id: database.id(),
+                                    table_name: tname,
+                                    table_id: tid,
+                                    schema_version: version,
+                                },
+                                info.clone(),
+                            );
+                            tables.insert(name.clone(), Arc::new(infoschema_v2::CachedTable { info, table: entry.clone(), size: 0 }));
+                        }
+                    }
+                    writer.add_special_db(database.info.clone(), tables);
+                }
+            });
+            self.schema_mut().foreign_keys_present |= foreign_keys_present;
+            self.schema_mut().table_locks_present |= table_locks_present;
+            self.schema_mut().table_modes_present |= table_modes_present;
+        }
+        for database in self.stored_schemas() {
+            let db = database.read();
             for table in db.deprecated_tables.iter_deref() {
                 let ti = table.read();
-                self.schema_mut().foreign_keys_present |= !ti.foreign_keys.is_empty();
-                self.schema_mut().table_locks_present |= ti.lock.is_some();
-                self.schema_mut().table_modes_present |= ti.mode != tidb_model::TableMode::NORMAL;
-                if origin.is_none() { data.add_table_info(infoschema_v2::TableItem { db_name: db.name.clone(), db_id: db.id,
-                    table_name: ti.name.clone(), table_id: ti.id, schema_version: version }, table.clone()); }
+                if origin.is_some() {
+                    self.schema_mut().foreign_keys_present |= !ti.foreign_keys.is_empty();
+                    self.schema_mut().table_locks_present |= ti.lock.is_some();
+                    self.schema_mut().table_modes_present |= ti.mode != tidb_model::TableMode::NORMAL;
+                }
                 let changed = origin.as_ref().and_then(|o| o.tables.get(&(db.id, ti.id)))
                     .is_none_or(|(name, old)| name != &db.name || !old.ptr_eq(&table));
                 if changed {
                     if let Some(entry) = self.schema.databases.get(db.name.lowercase()).and_then(|db| db.tables.get(ti.name.lowercase())) {
                         let info = match entry.as_ref() { TableEntry::Kv(t) => t.meta(), _ => table.clone() };
                         let size = infoschema_v2::table_cache_entry_size(&info.read(), entry);
-                        let table_version = data.table_item_version(ti.id, version).unwrap_or(version);
+                        let table_version = if origin.is_some() {
+                            data.table_item_version(ti.id, version).unwrap_or(version)
+                        } else {
+                            version
+                        };
                         data.table_cache.set(infoschema_v2::TableCacheKey { table_id: ti.id, schema_version: table_version },
                             Arc::new(infoschema_v2::CachedTable { info, table: entry.clone(), size }), size);
                     }
                 }
             }
         }
-        for database in self.schema.databases.values().filter(|db| infoschema_v2::is_special_db(&db.name().go_to_lower())) {
-            let db_lower = database.name().go_to_lower();
-            if origin.is_some() && data.has_special_db(&db_lower) {
-                continue;
-            }
-            let mut tables = HashMap::new();
-            for (name, entry) in &database.tables {
-                if let TableEntry::Kv(table) = entry.as_ref() {
-                    let info = table.meta().clone();
-                    data.add_table_info(infoschema_v2::TableItem { db_name: database.info.read().name.clone(), db_id: database.id(), table_name: info.read().name.clone(), table_id: info.read().id, schema_version: version }, info.clone());
-                    tables.insert(name.clone(), Arc::new(infoschema_v2::CachedTable { info, table: entry.clone(), size: 0 }));
+        if origin.is_some() {
+            for database in self.schema.databases.values().filter(|db| infoschema_v2::is_special_db(&db.name().go_to_lower())) {
+                let db_lower = database.name().go_to_lower();
+                if data.has_special_db(&db_lower) {
+                    continue;
                 }
+                let mut tables = HashMap::new();
+                for (name, entry) in &database.tables {
+                    if let TableEntry::Kv(table) = entry.as_ref() {
+                        let info = table.meta().clone();
+                        data.add_table_info(infoschema_v2::TableItem { db_name: database.info.read().name.clone(), db_id: database.id(), table_name: info.read().name.clone(), table_id: info.read().id, schema_version: version }, info.clone());
+                        tables.insert(name.clone(), Arc::new(infoschema_v2::CachedTable { info, table: entry.clone(), size: 0 }));
+                    }
+                }
+                data.add_special_db(database.info.clone(), tables);
             }
-            data.add_special_db(database.info.clone(), tables);
         }
         let v2 = infoschema_v2::InfoSchemaV2::new(data, loader, version, self.schema_ts());
         self.v2_pins = infoschema_v2::ReaderPins::new(&v2);
@@ -570,6 +640,8 @@ impl SessionExtendedInfoSchema {
             let database = Arc::make_mut(database);
             let mut db = database.info.read().clone();
             db.deprecated_tables = Default::default();
+            // Go `Builder.InitWithDBInfos` clears `TableName2ID` once processed.
+            db.table_name2id = None;
             database.info = tidb_model::GoShared::new(db);
             database.tables.clear();
         }
@@ -1781,6 +1853,14 @@ impl SessionExtendedInfoSchema {
         self.schema_mut().schema_ts = ts;
         if let Some(v2) = &mut self.schema_mut().v2 {
             v2.ts = ts;
+            // `latest_index_schema` and `planner_view` memoize cloned
+            // `InfoSchemaV2` handles (`lazy`, `codec.lazy`, and
+            // `PlannerSchemaView.shared_lazy`). Drop both so a refreshed
+            // snapshot TS (Go `CloneAndUpdateTS`) never keeps calling
+            // `keep_alive()` with the stale DDL-time timestamp and pinning
+            // cluster GC `minstartts`.
+            self.schema_mut().latest_index_schema.take();
+            self.planner_view = Arc::default();
         }
         let mut cache = self.schema.masking_policies.clone_for_builder();
         cache.set_snapshot_ts(ts);

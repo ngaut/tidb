@@ -280,6 +280,149 @@ struct Indexes {
     specials: HashMap<String, (GoShared<DBInfo>, HashMap<String, Arc<CachedTable>>)>,
 }
 
+impl Indexes {
+    fn reset_before_full_load(&mut self, version: i64) {
+        self.by_name.reset_items(version);
+        self.by_id.reset_items(version);
+        self.schema_map.reset(version);
+        self.schema_id2name.reset(version);
+        self.global_temporary_tables.reset(version);
+        self.pid2tid.reset(version);
+        self.table_info_resident.reset(version);
+        self.referred_foreign_keys.reset(version);
+    }
+
+    fn add_db(&mut self, version: i64, mut db: DBInfo) {
+        db.deprecated_tables = Default::default();
+        let name = db.name.lowercase().to_owned();
+        self.schema_id2name.set(db.id, version, Some(name.clone()));
+        self.schema_map.set(name, version, Some(GoShared::new(db)));
+    }
+
+    fn add_special_db(&mut self, db: GoShared<DBInfo>, tables: HashMap<String, Arc<CachedTable>>) {
+        let name = db.read().name.lowercase().to_owned();
+        self.specials.entry(name).or_insert((db, tables));
+    }
+
+    fn add_table_item(&mut self, item: TableItem) {
+        self.by_name.set(
+            (
+                item.db_name.lowercase().into(),
+                item.table_name.lowercase().into(),
+            ),
+            item.schema_version,
+            Some(item.clone()),
+        );
+        self.by_id
+            .set(item.table_id, item.schema_version, Some(item));
+    }
+
+    fn add_table_info(&mut self, item: TableItem, info: GoShared<TableInfo>) {
+        let ver = item.schema_version;
+        self.by_name.set(
+            (
+                item.db_name.lowercase().into(),
+                item.table_name.lowercase().into(),
+            ),
+            ver,
+            Some(item.clone()),
+        );
+        self.by_id.set(item.table_id, ver, Some(item.clone()));
+        let ti = info.read();
+        if ti.temp_table_type == tidb_model::TempTableType::GLOBAL {
+            self.global_temporary_tables
+                .set(item.table_id, ver, Some(item.clone()));
+        }
+        if let Some(pi) = ti.get_partition_info() {
+            for id in pi.read().definitions.map_visible(|d| d.id) {
+                self.pid2tid.set(id, ver, Some(item.table_id));
+            }
+        }
+        if has_special_attributes(&ti) {
+            self.table_info_resident.set(
+                (item.db_name.lowercase().into(), item.table_id),
+                ver,
+                Some(info.clone()),
+            );
+        }
+        self.add_referred_foreign_keys(&item.db_name, &ti, ver);
+    }
+
+    fn add_referred_foreign_keys(&mut self, schema: &CiString, table: &TableInfo, version: i64) {
+        for fk in table.foreign_keys.iter_deref() {
+            let fk = fk.read();
+            if fk.version < tidb_model::table::FK_VERSION1 {
+                continue;
+            }
+            let key = (
+                fk.ref_schema.lowercase().to_owned(),
+                fk.ref_table.lowercase().to_owned(),
+            );
+            let mut refs = self
+                .referred_foreign_keys
+                .get(&key, version)
+                .unwrap_or_default();
+            if refs
+                .iter()
+                .any(|r| same_reference(r, schema, &table.name, &fk.name))
+            {
+                continue;
+            }
+            refs.push(ReferredFKInfo {
+                child_schema: schema.clone(),
+                child_table: table.name.clone(),
+                child_fk_name: fk.name.clone(),
+                cols: fk.ref_cols.map_visible(Clone::clone).into(),
+            });
+            refs.sort_by(|a, b| {
+                (
+                    a.child_schema.lowercase(),
+                    a.child_table.lowercase(),
+                    a.child_fk_name.lowercase(),
+                )
+                    .cmp(&(
+                        b.child_schema.lowercase(),
+                        b.child_table.lowercase(),
+                        b.child_fk_name.lowercase(),
+                    ))
+            });
+            self.referred_foreign_keys.set(key, version, Some(refs));
+        }
+    }
+}
+
+/// Write guard passed to [`Data::apply_full_load`] so a full load's reset and
+/// repopulation execute atomically under one `indexes` write lock.
+pub struct FullLoadWriter<'a> {
+    idx: &'a mut Indexes,
+}
+
+impl FullLoadWriter<'_> {
+    /// Records one database into the locked full-load index batch.
+    pub fn add_db(&mut self, version: i64, db: DBInfo) {
+        self.idx.add_db(version, db);
+    }
+
+    /// Records one special database into the locked full-load index batch.
+    pub fn add_special_db(
+        &mut self,
+        db: GoShared<DBInfo>,
+        tables: HashMap<String, Arc<CachedTable>>,
+    ) {
+        self.idx.add_special_db(db, tables);
+    }
+
+    /// Records one lightweight table name/id entry into the locked full-load batch.
+    pub fn add_table_item(&mut self, item: TableItem) {
+        self.idx.add_table_item(item);
+    }
+
+    /// Records one table's full identity, partition, resident, and FK indexes.
+    pub fn add_table_info(&mut self, item: TableItem, info: GoShared<TableInfo>) {
+        self.idx.add_table_info(item, info);
+    }
+}
+
 /// Go `Data`: shared by current and historical InfoSchemaV2 images.
 #[derive(Debug)]
 pub struct Data {
@@ -335,12 +478,8 @@ impl Data {
         self.table_cache.set_capacity_and_wait_evict(capacity);
     }
     /// Go `Data.addDB`: Deprecated.Tables must not retain evictable tables.
-    pub fn add_db(&self, version: i64, mut db: DBInfo) {
-        db.deprecated_tables = Default::default();
-        let name = db.name.lowercase().to_owned();
-        let mut idx = self.indexes.write().unwrap();
-        idx.schema_id2name.set(db.id, version, Some(name.clone()));
-        idx.schema_map.set(name, version, Some(GoShared::new(db)));
+    pub fn add_db(&self, version: i64, db: DBInfo) {
+        self.indexes.write().unwrap().add_db(version, db);
     }
     /// Go `Data.deleteDB`.
     pub fn delete_db(&self, db: &DBInfo, version: i64) {
@@ -351,13 +490,7 @@ impl Data {
     }
     /// Go `Data.addSpecialDB`.
     pub fn add_special_db(&self, db: GoShared<DBInfo>, tables: HashMap<String, Arc<CachedTable>>) {
-        let name = db.read().name.lowercase().to_owned();
-        self.indexes
-            .write()
-            .unwrap()
-            .specials
-            .entry(name)
-            .or_insert((db, tables));
+        self.indexes.write().unwrap().add_special_db(db, tables);
     }
     /// Whether `add_special_db` has already registered `name` (lowercased).
     pub(crate) fn has_special_db(&self, name: &str) -> bool {
@@ -365,17 +498,7 @@ impl Data {
     }
     /// Go `Data.addTableItem` for ordinary names during a V2 full load.
     pub fn add_table_item(&self, item: TableItem) {
-        let mut idx = self.indexes.write().unwrap();
-        idx.by_name.set(
-            (
-                item.db_name.lowercase().into(),
-                item.table_name.lowercase().into(),
-            ),
-            item.schema_version,
-            Some(item.clone()),
-        );
-        idx.by_id
-            .set(item.table_id, item.schema_version, Some(item));
+        self.indexes.write().unwrap().add_table_item(item);
     }
     /// Go `Data.add`, including partition and resident special-attribute indexes.
     pub fn add(&self, item: TableItem, table: CachedTable) {
@@ -392,37 +515,7 @@ impl Data {
     /// Go `Builder.InitWithDBInfos` V2: populate identity and resident indexes
     /// without retaining ordinary TableInfo or constructing table.Table.
     pub fn add_table_info(&self, item: TableItem, info: GoShared<TableInfo>) {
-        let mut idx = self.indexes.write().unwrap();
-        let ver = item.schema_version;
-        idx.by_name.set(
-            (
-                item.db_name.lowercase().into(),
-                item.table_name.lowercase().into(),
-            ),
-            ver,
-            Some(item.clone()),
-        );
-        idx.by_id.set(item.table_id, ver, Some(item.clone()));
-        let ti = info.read();
-        if ti.temp_table_type == tidb_model::TempTableType::GLOBAL {
-            idx.global_temporary_tables
-                .set(item.table_id, ver, Some(item.clone()));
-        }
-        if let Some(pi) = ti.get_partition_info() {
-            for id in pi.read().definitions.map_visible(|d| d.id) {
-                idx.pid2tid.set(id, ver, Some(item.table_id));
-            }
-        }
-        if has_special_attributes(&ti) {
-            idx.table_info_resident.set(
-                (item.db_name.lowercase().into(), item.table_id),
-                ver,
-                Some(info.clone()),
-            );
-        }
-        drop(ti);
-        drop(idx);
-        self.add_referred_foreign_keys(&item.db_name, &info.read(), ver);
+        self.indexes.write().unwrap().add_table_info(item, info);
     }
     /// Go `Data.remove` and `Builder.applyDropTableV2` partition tombstones.
     pub fn remove(&self, item: &TableItem, version: i64) {
@@ -470,46 +563,10 @@ impl Data {
     }
     /// Go `Data.addReferredForeignKeys`.
     pub fn add_referred_foreign_keys(&self, schema: &CiString, table: &TableInfo, version: i64) {
-        let mut idx = self.indexes.write().unwrap();
-        for fk in table.foreign_keys.iter_deref() {
-            let fk = fk.read();
-            if fk.version < tidb_model::table::FK_VERSION1 {
-                continue;
-            }
-            let key = (
-                fk.ref_schema.lowercase().to_owned(),
-                fk.ref_table.lowercase().to_owned(),
-            );
-            let mut refs = idx
-                .referred_foreign_keys
-                .get(&key, version)
-                .unwrap_or_default();
-            if refs
-                .iter()
-                .any(|r| same_reference(r, schema, &table.name, &fk.name))
-            {
-                continue;
-            }
-            refs.push(ReferredFKInfo {
-                child_schema: schema.clone(),
-                child_table: table.name.clone(),
-                child_fk_name: fk.name.clone(),
-                cols: fk.ref_cols.map_visible(Clone::clone).into(),
-            });
-            refs.sort_by(|a, b| {
-                (
-                    a.child_schema.lowercase(),
-                    a.child_table.lowercase(),
-                    a.child_fk_name.lowercase(),
-                )
-                    .cmp(&(
-                        b.child_schema.lowercase(),
-                        b.child_table.lowercase(),
-                        b.child_fk_name.lowercase(),
-                    ))
-            });
-            idx.referred_foreign_keys.set(key, version, Some(refs));
-        }
+        self.indexes
+            .write()
+            .unwrap()
+            .add_referred_foreign_keys(schema, table, version);
     }
     /// Go `Data.deleteReferredForeignKeys`.
     pub fn delete_referred_foreign_keys(&self, schema: &CiString, table: &TableInfo, version: i64) {
@@ -538,14 +595,17 @@ impl Data {
     /// Go `Data.resetBeforeFullLoad`.
     pub fn reset_before_full_load(&self, version: i64) {
         let mut idx = self.indexes.write().unwrap();
-        idx.by_name.reset_items(version);
-        idx.by_id.reset_items(version);
-        idx.schema_map.reset(version);
-        idx.schema_id2name.reset(version);
-        idx.global_temporary_tables.reset(version);
-        idx.pid2tid.reset(version);
-        idx.table_info_resident.reset(version);
-        idx.referred_foreign_keys.reset(version);
+        idx.reset_before_full_load(version);
+    }
+    /// Runs a V2 full load (`reset_before_full_load` followed by all DB, table
+    /// item, table info, referred FK, and special DB insertions) under a single
+    /// write lock on `indexes` so concurrent readers never observe transient
+    /// tombstones between reset and repopulation.
+    pub fn apply_full_load(&self, version: i64, populate: impl FnOnce(&mut FullLoadWriter<'_>)) {
+        let mut idx = self.indexes.write().unwrap();
+        idx.reset_before_full_load(version);
+        let mut writer = FullLoadWriter { idx: &mut idx };
+        populate(&mut writer);
     }
     /// Go `Data.gcOldFKVersion`: one batch of old referred foreign keys.
     pub fn gc_old_fk_version(&self, version: i64) -> usize {

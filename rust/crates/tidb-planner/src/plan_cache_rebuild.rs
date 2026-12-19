@@ -442,6 +442,19 @@ fn bind_aggregate_expressions(
     bind_conditions(group_by, context)
 }
 
+fn bind_part_info(
+    part_info: &mut Option<
+        std::sync::Arc<tidb_planner_core_operator_physicalop::PhysPlanPartInfo>,
+    >,
+    context: &CachedPlanRebuildContext<'_>,
+) -> Result<(), PlanCacheRebuildError> {
+    if let Some(info) = part_info {
+        let part = std::sync::Arc::make_mut(info);
+        bind_conditions(&mut part.pruning_conds, context)?;
+    }
+    Ok(())
+}
+
 /// Go parameter constants read the current execute values through the
 /// session expression context. Refresh cached values without dropping marker
 /// provenance; range construction and execution still read the current context.
@@ -524,13 +537,30 @@ fn bind_plan_expressions(
             &mut aggregation.group_by_items,
             context,
         )? },
+        PhysicalPlan::TableScan(scan) => {
+            bind_part_info(&mut scan.plan_part_info, context)?;
+        }
+        PhysicalPlan::TableReader(reader) => {
+            bind_part_info(&mut reader.plan_part_info, context)?;
+            for info in &mut reader.table_scan_and_partition_infos {
+                bind_part_info(&mut info.phys_plan_part_info, context)?;
+            }
+        }
+        PhysicalPlan::IndexReader(reader) => {
+            bind_part_info(&mut reader.plan_part_info, context)?;
+        }
+        PhysicalPlan::IndexLookUpReader(reader) => {
+            bind_part_info(&mut reader.plan_part_info, context)?;
+        }
+        PhysicalPlan::IndexMergeReader(reader) => {
+            bind_part_info(&mut reader.plan_part_info, context)?;
+        }
         // Go `rebuildRange` rebuilds an Update or Delete through its
         // `SelectPlan` only (below): the assignments are evaluated when the
         // update runs, reading this execute's parameters (`Constant.Eval`),
         // so rebuilding them needs no statement.
         PhysicalPlan::Dml(_)
         | PhysicalPlan::Limit(_)
-        | PhysicalPlan::TableScan(_)
         | PhysicalPlan::TableSample(_)
         | PhysicalPlan::MemTable(_)
         | PhysicalPlan::TableDual(_)
@@ -547,15 +577,11 @@ fn bind_plan_expressions(
         | PhysicalPlan::UnionAll(_)
         | PhysicalPlan::Sequence(_)
         | PhysicalPlan::CalcFoundRows(_)
-        | PhysicalPlan::TableReader(_)
         | PhysicalPlan::ExchangeSender(_)
         | PhysicalPlan::IndexScan(_)
-        | PhysicalPlan::IndexReader(_)
-        | PhysicalPlan::IndexLookUpReader(_)
         | PhysicalPlan::LocalIndexLookUp(_)
         | PhysicalPlan::PointGet(_)
-        | PhysicalPlan::BatchPointGet(_)
-        | PhysicalPlan::IndexMergeReader(_) => {}
+        | PhysicalPlan::BatchPointGet(_) => {}
     }
     Ok(())
 }

@@ -150,8 +150,8 @@ impl std::fmt::Display for EtcdError {
 impl std::error::Error for EtcdError {}
 
 /// Go `clientv3.Config.Endpoints`: a configured PD client URL, with
-/// `http://` added to a bare `host:port`.
-fn normalize_endpoint(endpoint: &str) -> Result<String, EtcdError> {
+/// `https://` (when cluster TLS is enabled) or `http://` added to a bare `host:port`.
+fn normalize_endpoint(endpoint: &str, tls_enabled: bool) -> Result<String, EtcdError> {
     let invalid = |message: String| EtcdError::InvalidEndpoint {
         endpoint: endpoint.to_owned(),
         message,
@@ -169,6 +169,8 @@ fn normalize_endpoint(endpoint: &str) -> Result<String, EtcdError> {
     }
     let normalized = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
         endpoint.to_owned()
+    } else if tls_enabled {
+        format!("https://{endpoint}")
     } else {
         format!("http://{endpoint}")
     };
@@ -179,7 +181,11 @@ fn normalize_endpoint(endpoint: &str) -> Result<String, EtcdError> {
 
 /// The configured endpoints, normalized, first occurrence kept, optionally
 /// sorted.
-fn normalize_endpoints<I, S>(endpoints: I, sort: bool) -> Result<Vec<String>, EtcdError>
+fn normalize_endpoints<I, S>(
+    endpoints: I,
+    sort: bool,
+    tls_enabled: bool,
+) -> Result<Vec<String>, EtcdError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -187,7 +193,7 @@ where
     let mut normalized = Vec::new();
     let mut seen = HashSet::new();
     for endpoint in endpoints {
-        let endpoint = normalize_endpoint(endpoint.as_ref())?;
+        let endpoint = normalize_endpoint(endpoint.as_ref(), tls_enabled)?;
         if seen.insert(endpoint.clone()) {
             normalized.push(endpoint);
         }
@@ -421,7 +427,7 @@ impl EtcdClient {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let endpoints = normalize_endpoints(endpoints, false)?;
+        let endpoints = normalize_endpoints(endpoints, false, security.is_tls_enabled())?;
         if endpoints.is_empty() {
             return Err(EtcdError::NoEndpoint);
         }
@@ -1910,7 +1916,7 @@ impl EtcdLeaseSession {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let endpoints = normalize_endpoints(endpoints, false)?;
+        let endpoints = normalize_endpoints(endpoints, false, security.is_tls_enabled())?;
         if endpoints.is_empty() {
             return Err(EtcdError::NoEndpoint);
         }
@@ -2154,7 +2160,7 @@ impl EtcdWatcher {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let endpoints = normalize_endpoints(endpoints, false)?;
+        let endpoints = normalize_endpoints(endpoints, false, security.is_tls_enabled())?;
         if endpoints.is_empty() {
             return Err(EtcdError::NoEndpoint);
         }
@@ -2532,6 +2538,25 @@ mod tests {
     fn endpoints_preserve_authority_and_defer_scheme_to_security() {
         let client = EtcdClient::connect(["127.0.0.1:2379"], Duration::from_millis(50)).unwrap();
         assert_eq!(client.endpoints(), ["http://127.0.0.1:2379".to_owned()]);
+        let tls = Arc::new(ClusterSecurity::new(
+            "/ca.pem".to_owned(),
+            "/cert.pem".to_owned(),
+            "/key.pem".to_owned(),
+            Vec::new(),
+        ));
+        let tls_client = EtcdClient::connect_with_security(
+            ["127.0.0.1:2379", "https://127.0.0.2:2379"],
+            Duration::from_millis(50),
+            tls,
+        )
+        .unwrap();
+        assert_eq!(
+            tls_client.endpoints(),
+            [
+                "https://127.0.0.1:2379".to_owned(),
+                "https://127.0.0.2:2379".to_owned(),
+            ]
+        );
         for endpoint in [
             "127.0.0.1:2379",
             "http://127.0.0.1:2379",

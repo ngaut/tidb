@@ -17,7 +17,7 @@ use std::time::Duration;
 use fail::fail_point;
 use tokio::sync::{oneshot, Mutex, Notify, RwLock, Semaphore};
 use tokio::task::JoinHandle;
-use tokio::time::sleep;
+use crate::go::transport::sleep;
 
 use crate::async_util::Cancellation;
 use crate::backoff::Backoff;

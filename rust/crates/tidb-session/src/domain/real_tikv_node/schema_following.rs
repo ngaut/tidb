@@ -390,7 +390,7 @@ where
         Box::new(move |current| {
             match reload(
                 &transaction_opener,
-                PRODUCTION_CONTROL_PLANE_TIMEOUT,
+                PRODUCTION_CATALOG_RELOAD_TIMEOUT,
                 current,
                 &loader,
             ) {

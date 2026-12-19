@@ -299,6 +299,7 @@ impl DomainSessions for Domain {
             follower: catalog_follower::CatalogFollower::new(
                 Arc::clone(&self.catalog),
                 loaded.schema_meta_version(),
+                loaded.schema_ts(),
                 loaded.skipped_tables().to_vec(),
             ),
             commit_hooks: Box::new({
@@ -1067,10 +1068,7 @@ impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext 
         table_id: i64,
     ) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
         self.with_session(|session| {
-            let catalog = session.session.shared_catalog();
-            let catalog = catalog
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let catalog = session.node.domain().catalog.get_latest();
             Ok(catalog.table_by_id(table_id).map(|(_, table)| table.meta()))
         })
         .ok()

@@ -7508,3 +7508,52 @@ fn reorg_partition_backfills_only_a_primary_key_with_index_entries() {
         );
     }
 }
+
+/// Go `SubmitBatch` applies BDR admission to `ActionRecoverTable` and
+/// `ActionRecoverSchema` (`RECOVER TABLE`, `FLASHBACK TABLE`,
+/// `FLASHBACK DATABASE`) just like every other persisted DDL job.
+#[test]
+fn recover_table_and_schema_are_denied_by_bdr_primary_and_secondary_role() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(7513)).unwrap();
+    rows(
+        &mut session,
+        "REPLACE INTO mysql.tidb VALUES ('tikv_gc_safe_point', '20000101-00:00:00 +0000', '')",
+    );
+    rows(&mut session, "CREATE TABLE test.bt5 (a INT)");
+    rows(&mut session, "CREATE TABLE test.bt6 (a INT)");
+    rows(&mut session, "CREATE DATABASE bdr_rec_db");
+    rows(&mut session, "CREATE TABLE bdr_rec_db.t1 (a INT)");
+    rows(&mut session, "DROP TABLE test.bt5");
+    rows(&mut session, "DROP TABLE test.bt6");
+    rows(&mut session, "DROP DATABASE bdr_rec_db");
+
+    for (role, expected_msg) in [
+        (
+            "PRIMARY",
+            "The operation is not allowed while the bdr role of this cluster is set to primary.",
+        ),
+        (
+            "SECONDARY",
+            "The operation is not allowed while the bdr role of this cluster is set to secondary.",
+        ),
+    ] {
+        rows(&mut session, &format!("ADMIN SET BDR ROLE {role}"));
+        for sql in [
+            "RECOVER TABLE test.bt5",
+            "FLASHBACK TABLE test.bt6",
+            "FLASHBACK DATABASE bdr_rec_db",
+        ] {
+            let err = session
+                .node_conn()
+                .execute_write(sql)
+                .expect_err(&format!("{sql} should be rejected under BDR {role}"));
+            assert_eq!((err.code, err.message.as_str()), (8263, expected_msg), "{sql}");
+        }
+    }
+
+    rows(&mut session, "ADMIN UNSET BDR ROLE");
+    rows(&mut session, "RECOVER TABLE test.bt5");
+    rows(&mut session, "FLASHBACK TABLE test.bt6");
+    rows(&mut session, "FLASHBACK DATABASE bdr_rec_db");
+}

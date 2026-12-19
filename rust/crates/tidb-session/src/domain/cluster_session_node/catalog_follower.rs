@@ -37,6 +37,12 @@ pub(super) struct CatalogFollower {
     /// The schema version the session's tables were built from. A move in
     /// `catalog` past this is what makes the connection rebuild them.
     schema_version: i64,
+    /// The InfoSchema snapshot timestamp the session last observed. Periodic
+    /// reloads refresh V2's `ts` via `refresh_snapshot_ts` even when
+    /// `schema_version` is unchanged; following `schema_ts` prevents a
+    /// long-lived session from continuing to report the last DDL's stale
+    /// timestamp into `recent_min_ts` and blocking cluster GC.
+    schema_ts: u64,
     /// Tables of the cluster the connection's catalog could not include,
     /// answered by name when a statement names one. Rebuilt with the catalog.
     pub(super) skipped: Vec<SkippedTable>,
@@ -46,11 +52,13 @@ impl CatalogFollower {
     pub(super) fn new(
         catalog: Arc<InfoCache>,
         schema_version: i64,
+        schema_ts: u64,
         skipped: Vec<SkippedTable>,
     ) -> Self {
         Self {
             catalog,
             schema_version,
+            schema_ts,
             skipped,
         }
     }
@@ -75,18 +83,24 @@ impl CatalogFollower {
     pub(super) fn rebuild(&mut self, session: &mut Session) {
         // Go pins InfoSchema independently of Domain.StatsHandle. Statistics
         // reads already see current publications, including inside a transaction.
-        if self.catalog.latest_schema_meta_version() == self.schema_version {
+        let loaded = self.catalog.get_latest();
+        let latest_version = loaded.schema_meta_version();
+        let latest_ts = loaded.schema_ts();
+        if latest_version == self.schema_version && latest_ts == self.schema_ts {
             return;
         }
-        let loaded = self.catalog.get_latest();
         let shared = session.shared_catalog();
         let mut catalog = shared.lock().unwrap_or_else(|poison| poison.into_inner());
         *catalog = (*loaded).clone();
         drop(catalog);
-        self.schema_version = loaded.schema_meta_version();
-        session.set_plan_cache_schema_version(loaded.schema_meta_version() as u64);
+        let version_changed = latest_version != self.schema_version;
+        self.schema_version = latest_version;
+        self.schema_ts = latest_ts;
+        if version_changed {
+            session.set_plan_cache_schema_version(latest_version as u64);
+            self.skipped = loaded.skipped_tables().to_vec();
+        }
         session.set_info_schema(Arc::clone(&loaded));
-        self.skipped = loaded.skipped_tables().to_vec();
     }
 }
 

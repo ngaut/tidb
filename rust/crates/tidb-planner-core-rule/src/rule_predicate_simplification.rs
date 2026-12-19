@@ -455,6 +455,11 @@ fn is_unsatisfiable(ctx: &RuleContext<'_>, left: &Expression, right: &Expression
         vec![comparison],
         None,
     );
+    if let (Some(marker), Some(reason)) =
+        (ctx.plan_cache_marker, outcome.skip_plan_cache_reason)
+    {
+        marker.set_skip_plan_cache(reason);
+    }
     outcome
         .conditions
         .first()
@@ -595,6 +600,11 @@ pub fn apply_predicate_simplification(
             predicates.clone(),
             valid,
         );
+        if let (Some(marker), Some(reason)) =
+            (ctx.plan_cache_marker, outcome.skip_plan_cache_reason)
+        {
+            marker.set_skip_plan_cache(reason);
+        }
         if outcome.conditions.len() == 1 {
             predicates = outcome.conditions;
         }
@@ -649,6 +659,11 @@ pub fn apply_predicate_simplification_for_join(
             predicates.clone(),
             valid,
         );
+        if let (Some(marker), Some(reason)) =
+            (ctx.plan_cache_marker, outcome.skip_plan_cache_reason)
+        {
+            marker.set_skip_plan_cache(reason);
+        }
         if outcome.conditions.len() == 1 {
             predicates = outcome.conditions;
         }
@@ -1132,5 +1147,63 @@ mod tests {
         let result = prune_empty_or_branches(&ctx, vec![equal_one, disjunction]);
         assert_eq!(result.len(), 2);
         assert!(result[1].equal(&less_three));
+    }
+
+    #[test]
+    fn simplification_without_constant_propagation_still_marks_skip_plan_cache() {
+        #[derive(Default)]
+        struct Marker(std::cell::RefCell<Vec<String>>);
+        impl tidb_planner_core_base::PlanCacheMarker for Marker {
+            fn set_skip_plan_cache(&self, reason: &str) {
+                self.0.borrow_mut().push(reason.to_owned());
+            }
+        }
+        let eq_param = |value: i64, order: i64| {
+            let mut expr = function("eq", vec![column(1), integer(value)]);
+            if let Expression::ScalarFunction(sf) = &mut expr {
+                if let Some(Expression::Constant(constant)) = sf.args.get_mut(1) {
+                    constant.param_marker = Some(tidb_expr::constant::ParamMarker { order });
+                }
+            }
+            expr
+        };
+        let allocator = PlanIdAllocator::new();
+        let marker = Marker::default();
+        let mut ctx = test_context(&allocator);
+        ctx.use_plan_cache = true;
+        ctx.plan_cache_marker = Some(&marker);
+
+        // `col = 7? AND col = 11?` folds to `[FALSE]` (`len == 1`) inside
+        // `propagate_constant` using bound parameter values. Both
+        // `apply_predicate_simplification` and `..._for_join` must forward
+        // `skip_plan_cache_reason` even when `propagate_constant == false`
+        // (matching Go `applyPredicateSimplificationHelper`).
+        let predicates = vec![eq_param(7, 0), eq_param(11, 1)];
+
+        let simplified = apply_predicate_simplification(&ctx, predicates.clone(), false, None);
+        assert_eq!(simplified.len(), 1);
+        assert!(is_unsatisfiable_expression(&ctx, &simplified[0]));
+        assert!(
+            !marker.0.borrow().is_empty(),
+            "apply_predicate_simplification(propagate_constant=false) must forward skip_plan_cache_reason"
+        );
+
+        marker.0.borrow_mut().clear();
+        let left_schema = Schema::new(vec![Column::new(1, integer_type())]);
+        let right_schema = Schema::new(vec![Column::new(2, integer_type())]);
+        let simplified = apply_predicate_simplification_for_join(
+            &ctx,
+            predicates,
+            &left_schema,
+            &right_schema,
+            false,
+            None,
+        );
+        assert_eq!(simplified.len(), 1);
+        assert!(is_unsatisfiable_expression(&ctx, &simplified[0]));
+        assert!(
+            !marker.0.borrow().is_empty(),
+            "apply_predicate_simplification_for_join(propagate_constant=false) must forward skip_plan_cache_reason"
+        );
     }
 }

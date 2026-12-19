@@ -29,10 +29,10 @@
 //! together with the dispatch scope guard.
 
 use prometheus::{
-    Counter, CounterVec, GaugeVec, Histogram, HistogramOpts, HistogramVec, IntCounter,
+    Counter, CounterVec, Gauge, GaugeVec, Histogram, HistogramOpts, HistogramVec, IntCounter,
     IntCounterVec, IntGauge, IntGaugeVec, Opts,
 };
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 /// Go `pkg/metrics` label constants (`session.go:265-303`).
 pub mod labels {
@@ -791,6 +791,8 @@ pub fn register_metrics() {
     LazyLock::force(&TLS_CIPHER);
     LazyLock::force(&PANIC_TOTAL);
     LazyLock::force(&MEMORY_USAGE);
+    LazyLock::force(&PROCESS_START_TIME_SECONDS);
+    register_process_collector();
 }
 
 /// Registers one collector with the process default registry, once: Go's
@@ -887,3 +889,118 @@ pub static PLAN_CACHE_PROCESS_DURATION: LazyLock<HistogramVec> = LazyLock::new(|
         "plan cache duration histogram",
     )
 });
+
+/// Standard Prometheus `process_start_time_seconds` exported by Go's default
+/// `collectors.NewProcessCollector` (queried by TiDB Grafana dashboards,
+/// alert rules, `information_schema.metrics_summary`, and HA test discovery).
+pub static PROCESS_START_TIME_SECONDS: LazyLock<Gauge> = LazyLock::new(|| {
+    register(Gauge::with_opts(Opts::new(
+        "process_start_time_seconds",
+        "Start time of the process since unix epoch in seconds.",
+    )))
+});
+
+struct ProcessCollector {
+    resident_memory_bytes: Gauge,
+    virtual_memory_bytes: Gauge,
+    open_fds: Gauge,
+}
+
+impl ProcessCollector {
+    fn new() -> Self {
+        Self {
+            resident_memory_bytes: Gauge::with_opts(Opts::new(
+                "process_resident_memory_bytes",
+                "Resident memory size in bytes.",
+            ))
+            .expect("process_resident_memory_bytes gauge"),
+            virtual_memory_bytes: Gauge::with_opts(Opts::new(
+                "process_virtual_memory_bytes",
+                "Virtual memory size in bytes.",
+            ))
+            .expect("process_virtual_memory_bytes gauge"),
+            open_fds: Gauge::with_opts(Opts::new(
+                "process_open_fds",
+                "Number of open file descriptors.",
+            ))
+            .expect("process_open_fds gauge"),
+        }
+    }
+}
+
+fn parse_proc_status_bytes(status: &str, key: &str) -> Option<u64> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix(key) {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return kb.checked_mul(1024);
+        }
+    }
+    None
+}
+
+impl prometheus::core::Collector for ProcessCollector {
+    fn desc(&self) -> Vec<&prometheus::core::Desc> {
+        let mut descs = Vec::with_capacity(3);
+        descs.extend(self.resident_memory_bytes.desc());
+        descs.extend(self.virtual_memory_bytes.desc());
+        descs.extend(self.open_fds.desc());
+        descs
+    }
+
+    fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        let mut families = Vec::with_capacity(3);
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            if let Some(rss) = parse_proc_status_bytes(&status, "VmRSS:") {
+                self.resident_memory_bytes.set(rss as f64);
+                families.extend(self.resident_memory_bytes.collect());
+            }
+            if let Some(vsize) = parse_proc_status_bytes(&status, "VmSize:") {
+                self.virtual_memory_bytes.set(vsize as f64);
+                families.extend(self.virtual_memory_bytes.collect());
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
+            self.open_fds.set(entries.count() as f64);
+            families.extend(self.open_fds.collect());
+        }
+        families
+    }
+}
+
+fn register_process_collector() {
+    static REGISTERED: OnceLock<()> = OnceLock::new();
+    REGISTERED.get_or_init(|| {
+        let _ = prometheus::default_registry().register(Box::new(ProcessCollector::new()));
+    });
+}
+
+#[cfg(test)]
+mod process_metrics_tests {
+    use super::*;
+
+    #[test]
+    fn proc_status_parser_extracts_rss_and_vsize_in_bytes() {
+        let sample = "Name:\ttidb-server\nVmSize:\t 123456 kB\nVmRSS:\t  65432 kB\n";
+        assert_eq!(parse_proc_status_bytes(sample, "VmRSS:"), Some(65432 * 1024));
+        assert_eq!(parse_proc_status_bytes(sample, "VmSize:"), Some(123456 * 1024));
+        assert_eq!(parse_proc_status_bytes(sample, "VmPeak:"), None);
+    }
+
+    #[test]
+    fn process_start_time_and_linux_process_metrics_are_gathered() {
+        register_metrics();
+        PROCESS_START_TIME_SECONDS.set(1_700_000_000.0);
+        let families = prometheus::default_registry().gather();
+        let names: Vec<&str> = families.iter().map(|family| family.name()).collect();
+        assert!(
+            names.contains(&"process_start_time_seconds"),
+            "process_start_time_seconds must be registered in default registry"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(names.contains(&"process_resident_memory_bytes"));
+            assert!(names.contains(&"process_virtual_memory_bytes"));
+            assert!(names.contains(&"process_open_fds"));
+        }
+    }
+}
