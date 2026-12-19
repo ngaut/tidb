@@ -513,7 +513,12 @@ impl InfoCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for &empty in built.empty_schema_versions() { versions.insert_empty_schema_version(empty); }
         let found = versions.get_by_version(version).unwrap_or_else(|| {
-            versions.insert(built.clone(), schema_ts);
+            // An isolated V2 snapshot full load (`!shares_v2_data`) for a
+            // version >= latest must not enter the live version history, or
+            // subsequent diff/publication reloads would detach from `self.data`.
+            if self.shares_v2_data(&built) || version < latest.schema_meta_version() {
+                versions.insert(built.clone(), schema_ts);
+            }
             built
         });
         // A concurrent request may have resized while storage was loading.
@@ -529,14 +534,24 @@ impl InfoCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(row_ids);
     }
 
+    /// Whether `schema` is either V1 or a V2 image backed by this cache's
+    /// shared live `Data` (as opposed to an isolated snapshot full load).
+    fn shares_v2_data(&self, schema: &SessionExtendedInfoSchema) -> bool {
+        schema
+            .v2()
+            .is_none_or(|v2| Arc::ptr_eq(&v2.data, &self.data))
+    }
+
     /// The historical cache's `get_latest` as the loader's diff base: a worker can
-    /// cache a newer image before the domain publishes it to sessions.
+    /// cache a newer image before the domain publishes it to sessions. Isolated
+    /// snapshot full loads (`!shares_v2_data`) are skipped so diffs always
+    /// extend the shared V2 `Data`.
     fn latest_cached(&self) -> Arc<SessionExtendedInfoSchema> {
         let latest = self
             .historical
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_latest();
+            .get_latest_matching(|schema| self.shares_v2_data(schema));
         latest.unwrap_or_else(|| self.get_latest())
     }
 
@@ -590,7 +605,9 @@ impl InfoCache {
         if !changed {
             if let Some(found) = self
                 .cached_version(version)
-                .filter(|schema| schema.uses_infoschema_v2() == use_v2)
+                .filter(|schema| {
+                    schema.uses_infoschema_v2() == use_v2 && self.shares_v2_data(schema)
+                })
             {
                 return Ok(ReloadedCatalog::Cached {
                     catalog: (*found).clone(),
@@ -693,7 +710,10 @@ impl InfoCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let built = self
             .cached_version(catalog.schema_meta_version())
-            .filter(|cached| cached.uses_infoschema_v2() == catalog.uses_infoschema_v2())
+            .filter(|cached| {
+                cached.uses_infoschema_v2() == catalog.uses_infoschema_v2()
+                    && self.shares_v2_data(cached)
+            })
             .unwrap_or_else(|| self.build(catalog, Some(&self.get_latest()), false));
         let version = built.schema_meta_version();
         self.check_old_versions(version);

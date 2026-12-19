@@ -511,7 +511,15 @@ impl SessionExtendedInfoSchema {
     ) {
         let version = self.schema_meta_version();
         data.table_cache.set_capacity(capacity);
-        let origin = self.v2_origin.take().filter(|origin| Arc::ptr_eq(&origin.source.data, &data));
+        let origin = self.v2_origin.take();
+        // A diff-staged schema carries only the tables touched by its diffs
+        // (no `table_name2id`). Always apply its diffs onto its origin's `Data`
+        // rather than falling through to `reset_before_full_load` on another
+        // `Data`, which would tombstone every untouched table.
+        let data = match &origin {
+            Some(origin) => Arc::clone(&origin.source.data),
+            None => data,
+        };
         if let Some(origin) = &origin {
             let mut origin = (**origin).clone();
             for (version, image) in std::mem::take(&mut self.v2_steps) { origin.apply_image(&data, version, image); }
@@ -570,6 +578,8 @@ impl SessionExtendedInfoSchema {
             let database = Arc::make_mut(database);
             let mut db = database.info.read().clone();
             db.deprecated_tables = Default::default();
+            // Go `Builder.InitWithDBInfos` clears `TableName2ID` once processed.
+            db.table_name2id = None;
             database.info = tidb_model::GoShared::new(db);
             database.tables.clear();
         }
