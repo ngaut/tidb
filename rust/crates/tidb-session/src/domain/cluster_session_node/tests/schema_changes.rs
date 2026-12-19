@@ -1258,4 +1258,20 @@ fn session_picks_up_refreshed_v2_schema_ts_without_version_change() {
     assert_eq!(active_is.schema_ts(), ts_new);
     active_is.v2().unwrap().schema_table_infos("absent").unwrap();
     assert_eq!(node.catalog.get_and_reset_recent_info_schema_ts(now), ts_new);
+
+    // Pooled `ClusterStatsSessionContext::latest_table_meta_by_id` must also
+    // read `domain().catalog.get_latest()` instead of its stale `shared_catalog()`.
+    let stats_ctx = crate::domain::cluster_session_node::ClusterStatsSessionContext::new(
+        session,
+        tidb_domain::global_sysvars::GlobalSysvars::default(),
+    );
+    let ts_newer = ts(1);
+    node.catalog.refresh_snapshot_ts(ts_newer);
+    node.catalog.get_and_reset_recent_info_schema_ts(now);
+    let _ = tidb_stats_handle_util::StatsSessionContext::latest_table_meta_by_id(&stats_ctx, 999_999);
+    assert_eq!(
+        node.catalog.get_and_reset_recent_info_schema_ts(now),
+        ts_newer,
+        "latest_table_meta_by_id must consult domain().catalog.get_latest(), not stale shared_catalog()",
+    );
 }
