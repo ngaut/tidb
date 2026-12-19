@@ -3618,3 +3618,49 @@ fn cached_executions_bind_without_walking_the_statement() {
     }
     assert_eq!(tidb_planner::plan_cache::marker_walks(), walks, "a cached execution walked its statement");
 }
+
+/// Dynamic LIST-partition pruning reads `PhysPlanPartInfo.pruning_conds` from
+/// the reader (`IndexMergeReader` / `TableReader` / `IndexReader` /
+/// `IndexLookUpReader`). `bind_plan_expressions` must rebind parameter markers
+/// inside `pruning_conds` on every cached-plan execution, or a second EXECUTE
+/// targeting a different LIST partition prunes it away and returns 0 rows.
+#[test]
+fn cached_list_partition_index_merge_rebinds_pruning_conds() {
+    let mut session = Session::new();
+    for sql in [
+        "set tidb_enable_list_partition = 1",
+        "set tidb_enable_prepared_plan_cache = 1",
+        "set tidb_partition_prune_mode = 'dynamic'",
+        "create table lp_t1 (c_int int, c_str varchar(40), primary key (c_int), key(c_str)) \
+         partition by list (c_int) ( \
+           partition p0 values in (1, 5, 9), \
+           partition p1 values in (2, 6, 10), \
+           partition p2 values in (3, 7, 11), \
+           partition p3 values in (4, 8, 12) \
+         )",
+        "create table lp_t2 like lp_t1",
+        "insert into lp_t1 values (1, 'a'), (4, 'focused'), (7, 'b'), (9, 'c'), (10, 'd')",
+        "insert into lp_t2 select * from lp_t1",
+        "prepare s_im from 'select /*+ HASH_JOIN(lp_t1, lp_t2) */ lp_t1.c_int, lp_t2.c_str \
+         from lp_t1 join lp_t2 on lp_t1.c_int = lp_t2.c_int \
+         where lp_t1.c_int in (?, ?, ?) and lp_t2.c_str = ? or lp_t2.c_int = ?'",
+    ] {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+
+    // Warm with params hitting p0/p1/p2 (10, 7, 5, 'x', 9) -> returns row 9.
+    session.run("set @v0=10, @v1=7, @v2=5, @v3='x', @v4=9").unwrap();
+    assert_eq!(
+        row_text(session.run("execute s_im using @v0, @v1, @v2, @v3, @v4")),
+        [["9", "c"]]
+    );
+    assert_eq!(cache_flag(&mut session), "0");
+
+    // Second execute hits cache and targets p3 (c_int = 4).
+    session.run("set @v0=1, @v1=2, @v2=4, @v3='y', @v4=4").unwrap();
+    assert_eq!(
+        row_text(session.run("execute s_im using @v0, @v1, @v2, @v3, @v4")),
+        [["4", "focused"]]
+    );
+    assert_eq!(cache_flag(&mut session), "1");
+}

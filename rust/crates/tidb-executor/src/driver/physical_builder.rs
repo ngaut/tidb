@@ -5533,8 +5533,36 @@ fn build_index_merge_reader(
         .handle_cols
         .clone()
         .ok_or_else(|| DriverError::unsupported("an index merge's table scan has no handle columns"))?;
+    // Go `buildIndexMergeReader` (`builder.go:4851`): dynamically prune the
+    // table's partitions from `reader.plan_part_info` on every execution (so
+    // plan-cache hits re-evaluate `pruning_conds` with the current parameters
+    // instead of reusing a stale `dynamic_partition_access` list).
+    let dynamic_selected = if table_info.get_partition_info().is_some()
+        && !ctx.static_partition_prune()
+        && table_id == table_info.id
+        && reader.plan_part_info.is_some()
+    {
+        let pruned_pids = crate::index_reader::get_partition_ids_after_pruning(
+            catalog,
+            &table_info,
+            reader.plan_part_info.as_deref(),
+            ctx,
+        )
+        .map_err(DriverError::Exec)?;
+        Some(
+            pruned_pids
+                .into_iter()
+                .filter_map(|pid| physical_ids.iter().position(|id| *id == pid))
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        None
+    };
     for partial in &reader.partial_plans_raw {
-        let selected = index_merge_partition_indexes(partial, &table)?;
+        let selected = match &dynamic_selected {
+            Some(selected) => selected.clone(),
+            None => index_merge_partition_indexes(partial, &table)?,
+        };
         if let Some(scan) = embedded_index_scan(partial) {
             let worker = build_partial_index_worker(
                 plan,
