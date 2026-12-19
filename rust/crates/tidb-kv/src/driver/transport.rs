@@ -298,16 +298,39 @@ struct Slot {
 }
 
 impl Slot {
-    /// The open connection's request half, redialing once it has ended.
-    async fn sender(&self) -> Result<h2::client::SendRequest<Bytes>, Status> {
-        let sender = {
+    /// The open connection's request half, redialing once it has ended or
+    /// stopped accepting new streams (e.g., after a server GOAWAY while
+    /// earlier streams keep the connection task alive).
+    async fn sender(&self) -> Result<(h2::client::SendRequest<Bytes>, Arc<AtomicBool>), Status> {
+        let (sender, ended) = {
             let mut connection = self.connection.lock().await;
             if connection.ended.load(Ordering::Acquire) {
                 *connection = self.dialer.dial().await?;
             }
-            connection.sender.clone()
+            (connection.sender.clone(), Arc::clone(&connection.ended))
         };
-        sender.ready().await.map_err(unavailable)
+        match sender.ready().await {
+            Ok(ready) => Ok((ready, ended)),
+            Err(_) => {
+                // `SendRequest::ready` fails once the HTTP/2 connection
+                // receives GOAWAY or closes, even while older streams keep
+                // the connection task alive (`ended == false`). Mark this
+                // generation ended and redial once, matching grpc-go's
+                // immediate reconnect on GOAWAY.
+                ended.store(true, Ordering::Release);
+                let (sender, fresh_ended) = {
+                    let mut connection = self.connection.lock().await;
+                    if Arc::ptr_eq(&connection.ended, &ended)
+                        || connection.ended.load(Ordering::Acquire)
+                    {
+                        *connection = self.dialer.dial().await?;
+                    }
+                    (connection.sender.clone(), Arc::clone(&connection.ended))
+                };
+                let ready = sender.ready().await.map_err(unavailable)?;
+                Ok((ready, fresh_ended))
+            }
+        }
     }
 
     /// The request as sent: the connection's scheme and authority, tonic's
@@ -328,11 +351,14 @@ impl Slot {
     /// still streams once the response has begun goes on in its own task.
     async fn send(&self, mut req: Request<Body>) -> Result<Response<Body>, Status> {
         self.address(&mut req)?;
-        let mut sender = self.sender().await?;
+        let (mut sender, ended) = self.sender().await?;
         let (parts, body) = req.into_parts();
         let (response, send) = sender
             .send_request(Request::from_parts(parts, ()), false)
-            .map_err(unavailable)?;
+            .map_err(|err| {
+                ended.store(true, Ordering::Release);
+                unavailable(err)
+            })?;
         let mut writing = Box::pin(send_body(body, send));
         let mut written = false;
         let mut response = response;
@@ -359,8 +385,11 @@ impl Slot {
     /// ([`tikv_client::go::grpc_stream`]).
     async fn open(&self, mut req: Request<()>) -> Result<RawStream, Status> {
         self.address(&mut req)?;
-        let mut sender = self.sender().await?;
-        let (response, send) = sender.send_request(req, false).map_err(unavailable)?;
+        let (mut sender, ended) = self.sender().await?;
+        let (response, send) = sender.send_request(req, false).map_err(|err| {
+            ended.store(true, Ordering::Release);
+            unavailable(err)
+        })?;
         Ok(RawStream { send, response })
     }
 }
@@ -976,5 +1005,132 @@ mod tests {
         assert!(
             matches!(proc::block_on(connect(settings(addr))), Err(tikv_client::Error::GrpcAPI(e)) if e.code() == tonic::Code::Unavailable)
         );
+    }
+
+    /// When a server sends HTTP/2 GOAWAY while an earlier stream is still
+    /// open (keeping the old `h2::client::Connection` task alive so `ended`
+    /// remains `false`), `SendRequest::ready()` fails for new requests.
+    /// `Slot::sender` must immediately redial a fresh connection (matching
+    /// grpc-go's GOAWAY handling) instead of permanently returning Unavailable.
+    #[test]
+    fn a_connection_that_receives_goaway_while_draining_is_redialed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let peer = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    // Connection 1: accept one long-lived stream, hold it open
+                    // so the HTTP/2 connection stays alive, and send GOAWAY.
+                    let (sock1, _) = listener.accept().await.unwrap();
+                    let mut conn1 = h2::server::handshake(sock1).await.unwrap();
+                    let (_req, respond1) = conn1.accept().await.unwrap().unwrap();
+                    conn1.graceful_shutdown();
+                    // Keep pumping connection 1 (flushes GOAWAY and holds the
+                    // open stream alive) while connection 2 serves new RPCs.
+                    let pump1 = tokio::spawn(async move {
+                        let _keep_stream_open = respond1;
+                        while let Some(Ok(_)) = conn1.accept().await {}
+                    });
+                    let served = tokio::time::timeout(Duration::from_secs(5), async {
+                        let (sock2, _) = listener.accept().await.unwrap();
+                        serve(sock2, false).await
+                    })
+                    .await;
+                    pump1.abort();
+                    drop(served);
+                });
+        });
+        proc::block_on_until(
+            async {
+                let channel = connect(settings(addr)).await.unwrap();
+                // Open a long-lived stream on connection 1 (stays open).
+                let Channel::Streams { ref open, .. } = channel else {
+                    panic!("expected Streams channel");
+                };
+                let held = open(Request::builder().uri("/tikvpb.Tikv/BatchCommands").body(()).unwrap())
+                    .await
+                    .unwrap();
+                // Wait briefly for the server to accept the stream and send GOAWAY.
+                WorkerSleep::new(Duration::from_millis(200)).await;
+                let mut client = TikvClient::new(channel.clone());
+                let get = GetRequest { key: b"after_goaway".to_vec(), ..Default::default() };
+                assert_eq!(
+                    client.kv_get(get).await.unwrap().into_inner().value,
+                    b"after_goaway"
+                );
+                drop(held);
+            },
+            Instant::now() + Duration::from_secs(8),
+        )
+        .expect("GOAWAY redial timed out");
+        drop(peer);
+    }
+
+    /// When a TiKV peer briefly rejects reconnect attempts after dropping a
+    /// BatchCommands stream, `BatchCommandsStream::supervise` runs
+    /// `Backoffer::backoff` on a `goroutine-worker` thread (no Tokio reactor).
+    /// Regression test: `Backoffer` must sleep via `go::transport::sleep`
+    /// instead of panicking in `tokio::time::sleep` and killing the supervisor
+    /// permanently (`no available connections`).
+    #[test]
+    fn a_batch_stream_recovers_after_transient_reconnect_backoff() {
+        use tikv_client::tikv::{Client as _, KvConnect as _, TikvConnect};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let peer = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    // 1. Serve initial BatchCommands request, then drop the connection.
+                    let (sock1, _) = listener.accept().await.unwrap();
+                    let _ = tokio::time::timeout(Duration::from_millis(250), serve(sock1, false)).await;
+                    // 2. Reject two reconnect attempts immediately (closing the
+                    //    socket before HTTP/2 handshake) so the supervisor must
+                    //    enter `Backoffer::backoff(BO_TIKV_RPC, ...)` on its
+                    //    goroutine worker.
+                    for _ in 0..2 {
+                        let (bad, _) = listener.accept().await.unwrap();
+                        drop(bad);
+                    }
+                    // 3. Accept the recovered connection and serve `b"recovered"`.
+                    let (sock3, _) = listener.accept().await.unwrap();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), serve(sock3, false)).await;
+                });
+        });
+        let mut config = tikv_client::Config::default();
+        config.tikv_client.grpc_connection_count = 1;
+        let connector =
+            TikvConnect::from_config(Arc::new(tikv_client::SecurityManager::default()), &config);
+        super::super::tikv_store::store_runtime().unwrap();
+        proc::block_on_until(
+            async {
+                let client = connector.connect(&addr.to_string()).await.unwrap();
+                let get = |key: &[u8]| GetRequest { key: key.to_vec(), ..Default::default() };
+                let value = |reply: Box<dyn std::any::Any>| reply.downcast::<GetResponse>().unwrap().value;
+                assert_eq!(value(client.dispatch(&get(b"before")).await.unwrap()), b"before");
+                WorkerSleep::new(Duration::from_millis(500)).await;
+                let mut answer = None;
+                for _ in 0..100 {
+                    if let Ok(reply) = client.dispatch(&get(b"recovered")).await {
+                        answer = Some(value(reply));
+                        break;
+                    }
+                    WorkerSleep::new(Duration::from_millis(50)).await;
+                }
+                assert_eq!(answer.as_deref(), Some(b"recovered".as_slice()));
+            },
+            Instant::now() + Duration::from_secs(10),
+        )
+        .expect("batch stream supervisor failed to recover after backoff");
+        drop(peer);
     }
 }

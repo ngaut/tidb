@@ -2226,6 +2226,7 @@ impl BatchCommandsStream {
                     queue_capacity,
                 );
                 state.lock().await.outbound = Some(outbound);
+                outbound_ready.store(true, Ordering::Release);
                 ready.notify_waiters();
                 progress.reset();
                 observe_batch_client_unavailable(unavailable_started.elapsed());

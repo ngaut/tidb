@@ -1002,7 +1002,7 @@ impl TxnFileRetryBackoff {
                 let delay = backoff.next_delay_duration().ok_or_else(|| {
                     Error::StringError("txn file: region retry exhausted".to_owned())
                 })?;
-                tokio::time::sleep(delay).await;
+                crate::go::transport::sleep(delay).await;
                 Ok(())
             }
         }
@@ -1021,7 +1021,7 @@ impl TxnFileRetryBackoff {
                 let delay = backoff.next_delay_duration().ok_or_else(|| {
                     Error::StringError("txn file: region retry exhausted".to_owned())
                 })?;
-                tokio::time::sleep(delay).await;
+                crate::go::transport::sleep(delay).await;
                 Ok(())
             }
         }
@@ -1040,7 +1040,7 @@ impl TxnFileRetryBackoff {
                 let delay = backoff.next_delay_duration().ok_or_else(|| {
                     Error::StringError("txn file: RPC retry exhausted".to_owned())
                 })?;
-                tokio::time::sleep(delay).await;
+                crate::go::transport::sleep(delay).await;
                 Ok(())
             }
         }
@@ -1056,7 +1056,7 @@ impl TxnFileRetryBackoff {
                 .await
                 .map_err(Error::from),
             Self::Legacy(_) => {
-                tokio::time::sleep(Duration::from_millis(max_sleep_ms)).await;
+                crate::go::transport::sleep(Duration::from_millis(max_sleep_ms)).await;
                 Ok(())
             }
         }

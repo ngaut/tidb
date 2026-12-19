@@ -1872,7 +1872,7 @@ impl<PdC: PdClient> KvStore<PdC> {
                 ))
                 .into());
             }
-            tokio::time::sleep(delay).await;
+            crate::go::transport::sleep(delay).await;
         }
     }
 
