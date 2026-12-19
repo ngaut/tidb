@@ -65,14 +65,16 @@ fn false_constant() -> Expression {
     bool_constant(false)
 }
 
+/// Go `pickNewEQConds` / `pickEQCondsOnOuterCol` (`constant_propagation.go:508`,
+/// `:745`): any `*Constant` (including a prepared parameter or deferred fold
+/// produced by substituting a parameter) that currently evaluates to false or
+/// NULL collapses the CNF via `setConds2ConstFalse()`, which marks the plan
+/// cache skipped when mutable constants are present.
 fn is_false_constant(expression: &Expression) -> bool {
     let Expression::Constant(constant) = expression else {
         return false;
     };
-    if constant.param_marker.is_some() || constant.deferred_expr.is_some() {
-        return false;
-    }
-    matches!(constant.value, Datum::Null | Datum::Int(0) | Datum::UInt(0))
+    matches!(crate::truthy_of(&constant.value), Ok(None | Some(false)))
 }
 
 fn equal_column_constant(expression: &Expression) -> Option<(&Column, &Constant)> {
@@ -575,11 +577,18 @@ fn propagate_outer_constants(
             &mut known,
             &mut fresh,
         ) {
+            let over_optimized = conflict.is_some_and(|constant| {
+                maybe_over_optimized_4_plan_cache(use_plan_cache, &[Expression::Constant(constant)])
+            }) || maybe_over_optimized_4_plan_cache(
+                use_plan_cache,
+                filter_conditions,
+            ) || maybe_over_optimized_4_plan_cache(
+                use_plan_cache,
+                join_conditions,
+            );
             *join_conditions = vec![false_constant()];
             *filter_conditions = vec![false_constant()];
-            if conflict.is_some_and(|constant| {
-                maybe_over_optimized_4_plan_cache(use_plan_cache, &[Expression::Constant(constant)])
-            }) {
+            if over_optimized {
                 skip_reason = Some("some parameters may be overwritten when constant propagation");
             }
             return skip_reason;
@@ -591,10 +600,14 @@ fn propagate_outer_constants(
             &mut known,
             &mut fresh,
         ) {
-            *join_conditions = vec![false_constant()];
-            if conflict.is_some_and(|constant| {
+            let over_optimized = conflict.is_some_and(|constant| {
                 maybe_over_optimized_4_plan_cache(use_plan_cache, &[Expression::Constant(constant)])
-            }) {
+            }) || maybe_over_optimized_4_plan_cache(
+                use_plan_cache,
+                join_conditions,
+            );
+            *join_conditions = vec![false_constant()];
+            if over_optimized {
                 skip_reason = Some("some parameters may be overwritten when constant propagation");
             }
             return skip_reason;

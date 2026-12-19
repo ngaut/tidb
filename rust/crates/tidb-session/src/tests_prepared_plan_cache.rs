@@ -3664,3 +3664,100 @@ fn cached_list_partition_index_merge_rebinds_pruning_conds() {
     );
     assert_eq!(cache_flag(&mut session), "1");
 }
+
+/// Constant propagation inside a DNF (`OR`) disjunct (`c_int = ? AND c_int IN
+/// (?, ?, ?)`) folds the `IN` predicate to a deferred false constant when the
+/// first execution's parameter values contradict. Go's `pickNewEQConds`
+/// evaluates that deferred constant, collapses the disjunct via
+/// `setConds2ConstFalse`, and calls `SetSkipPlanCache` so the pruned plan is
+/// never cached and reused for later executions whose parameters satisfy the
+/// disjunct.
+#[test]
+fn cached_or_contradictory_and_disjunct_does_not_drop_branch() {
+    let mut session = Session::new();
+    for sql in [
+        "set tidb_enable_prepared_plan_cache = 1",
+        "set tidb_enable_clustered_index = 1",
+        "set tidb_enable_index_merge = 1",
+        "set tidb_partition_prune_mode = 'dynamic'",
+        "create table or_t1 (c_int int, c_str varchar(40), c_datetime datetime, c_decimal decimal(12,6), \
+           primary key (c_int, c_datetime), key(c_decimal), key(c_datetime)) \
+         partition by range (to_days(c_datetime)) ( \
+           partition p0 values less than (to_days('2020-02-01')), \
+           partition p1 values less than (to_days('2020-04-01')), \
+           partition p2 values less than (to_days('2020-06-01')), \
+           partition p3 values less than maxvalue \
+         )",
+        "create table or_t2 like or_t1",
+        "insert into or_t1 values (1, 'a', '2020-01-15 00:00:00', 1.0)",
+        "insert into or_t2 values \
+          (2, 'b', '2020-06-21 00:00:00', 2.0), \
+          (4, 'c', '2020-03-13 00:00:00', 4.0), \
+          (5, 'd', '2020-01-13 00:00:00', 5.0), \
+          (8, 'e', '2020-03-01 00:00:00', 8.0), \
+          (10, 'f', '2020-02-20 00:00:00', 10.0)",
+    ] {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+
+    let prepared = crate::tests_support::prepare_binary(
+        &mut session,
+        "select * from or_t1, or_t2 \
+          where or_t2.c_int = ? and or_t2.c_int in (?, ?, ?) or or_t2.c_int in (?, ?, ?)",
+    );
+
+    session.run("begin").unwrap();
+    // First execute: left disjunct `c_int = 8 AND c_int IN (11, 10, 6)` is false.
+    // Must skip plan cache so the pruned plan is not cached.
+    let crate::StmtOutput::Rows { rows: r1, .. } =
+        crate::tests_support::execute_binary(&mut session, &prepared, &[8, 11, 10, 6, 2, 3, 10])
+    else {
+        panic!("expected rows");
+    };
+    let mut k1: Vec<i64> = r1
+        .iter()
+        .map(|r| match &r[4] {
+            Datum::Int(v) => *v,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    k1.sort();
+    assert_eq!(k1, vec![2, 10]);
+    assert_eq!(cache_flag(&mut session), "0");
+
+    // Second execute: left disjunct `c_int = 10 AND c_int IN (10, 2, 1)` matches c_int = 10.
+    // Because the first execute skipped caching, this builds a fresh plan and returns 10.
+    let crate::StmtOutput::Rows { rows: r2, .. } =
+        crate::tests_support::execute_binary(&mut session, &prepared, &[10, 10, 2, 1, 8, 4, 5])
+    else {
+        panic!("expected rows");
+    };
+    let mut k2: Vec<i64> = r2
+        .iter()
+        .map(|r| match &r[4] {
+            Datum::Int(v) => *v,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    k2.sort();
+    assert_eq!(k2, vec![4, 5, 8, 10]);
+    assert_eq!(cache_flag(&mut session), "0");
+
+    // Third execute (reverse direction): left disjunct is false again on the cached plan
+    // from execute #2; must still return only [2, 10].
+    let crate::StmtOutput::Rows { rows: r3, .. } =
+        crate::tests_support::execute_binary(&mut session, &prepared, &[8, 11, 10, 6, 2, 3, 10])
+    else {
+        panic!("expected rows");
+    };
+    let mut k3: Vec<i64> = r3
+        .iter()
+        .map(|r| match &r[4] {
+            Datum::Int(v) => *v,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    k3.sort();
+    assert_eq!(k3, vec![2, 10]);
+    session.run("commit").unwrap();
+}
