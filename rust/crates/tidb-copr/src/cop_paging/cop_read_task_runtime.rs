@@ -1252,6 +1252,26 @@ impl CopReadTaskRuntime {
             let task = pending.remove(&batch.task_id).ok_or_else(|| {
                 CopReadTaskError::OtherError(format!("task id {} not found", batch.task_id))
             })?;
+            if batch.data_merged_into_response {
+                // Go `handleBatchCopResponse`: a merge acknowledgement has no
+                // child payload because its data was already merged into the
+                // enclosing `Response.data`. Count its processed keys without
+                // emitting an empty child response to the result consumer.
+                if let Some(counter) = &self.metadata.max_keys_read_counter {
+                    let processed = batch
+                        .exec_details_v2
+                        .as_ref()
+                        .and_then(|details| details.scan_detail_v2.as_ref())
+                        .map_or(0, |scan| scan.processed_versions);
+                    let total = counter
+                        .fetch_add(processed, Ordering::Relaxed)
+                        .saturating_add(processed);
+                    if self.metadata.max_keys_read > 0 && total > self.metadata.max_keys_read {
+                        return Err(CopReadTaskError::MaxKeysRead);
+                    }
+                }
+                continue;
+            }
             let region_error = batch.region_error.or_else(|| {
                 tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/batchCopRegionError")
                     .map(|_| Box::default())

@@ -2077,4 +2077,187 @@ mod pre_charge_hint_tests {
         // Row-count paging alone sends no hint.
         assert_eq!(hints_for(0), [0, 0]);
     }
+
+    /// Go `handleBatchCopResponse`: a store-batched child response carrying
+    /// `data_merged_into_response = true` has its payload merged into the
+    /// parent `Response.data`, so it must be counted as batched without
+    /// emitting an empty child response to raw consumers (e.g. ANALYZE).
+    #[test]
+    fn merged_store_batch_child_response_does_not_emit_empty_subset() {
+        use tidb_kv::Response as _;
+        use tidb_proto::StoreBatchTaskResponse;
+
+        struct MergedBatchStore;
+        impl NativeCopStore for MergedBatchStore {
+            fn cluster_id(&self) -> u64 {
+                0
+            }
+
+            fn locate<'a>(
+                &self,
+                _ranges: &mut (dyn Iterator<Item = (&'a [u8], &'a [u8])> + Send),
+                _kv_context: &tidb_kv::StatementKvContext,
+            ) -> Result<Vec<tikv_client::RegionWithLeader>, tikv_client::Error> {
+                unreachable!("fixed topology")
+            }
+
+            fn send(
+                &self,
+                _backoffer: &CopBackoffer,
+                request: CoprocessorRequest,
+                _region: (u64, u64, u64),
+                _timeout: Duration,
+                _kv_context: &tidb_kv::StatementKvContext,
+                _stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
+            ) -> Result<NativeCopSend, tikv_client::Error> {
+                let batch_responses = request
+                    .tasks
+                    .iter()
+                    .map(|task| StoreBatchTaskResponse {
+                        task_id: task.task_id,
+                        data: prost::bytes::Bytes::new(),
+                        data_merged_into_response: true,
+                        ..Default::default()
+                    })
+                    .collect();
+                Ok(NativeCopSend::Response(
+                    CoprocessorResponse {
+                        data: prost::bytes::Bytes::from_static(b"merged-analyze-payload"),
+                        batch_responses,
+                        ..Default::default()
+                    },
+                    None,
+                ))
+            }
+
+            fn resolve_lock(
+                &self,
+                _backoffer: &CopBackoffer,
+                _context: &tidb_proto::KvrpcContext,
+                _locks: Vec<KvrpcLockInfo>,
+                _lock_hints_in_request: tikv_client::txnkv::txnlock::LockHintsInRequest,
+                _caller_start_ts: u64,
+                _kv_context: &tidb_kv::StatementKvContext,
+            ) -> Result<LockRecoveryResult, tikv_client::Error> {
+                unreachable!("no lock expected")
+            }
+
+            fn backoff_region_miss(
+                &self,
+                _backoffer: &CopBackoffer,
+                reason: String,
+            ) -> Result<(), tikv_client::Error> {
+                panic!("unexpected region miss: {reason}")
+            }
+
+            fn backoff_lock_fast(
+                &self,
+                _backoffer: &CopBackoffer,
+                _max_sleep_ms: u64,
+                reason: String,
+            ) -> Result<(), tikv_client::Error> {
+                panic!("unexpected lock fast backoff: {reason}")
+            }
+
+            fn update_buckets_if_needed(&self, _region: (u64, u64, u64), _request: u64, _latest: u64) {}
+
+            fn invalidate_region(&self, _region: (u64, u64, u64)) {}
+
+            fn check_visibility(&self, _start_ts: u64) -> Result<(), tikv_client::Error> {
+                Ok(())
+            }
+        }
+
+        let key = |i: usize| vec![b'k', u8::try_from(i).unwrap()];
+        let topology: Vec<_> = (0..3)
+            .map(|i| RegionTaskTopology {
+                region_id: u64::try_from(i + 1).unwrap(),
+                region_epoch: Some(RegionTaskEpoch::default()),
+                peer: Some(RegionTaskPeer {
+                    id: u64::try_from(i + 1).unwrap(),
+                    store_id: 1,
+                    ..Default::default()
+                }),
+                start_key: key(i),
+                end_key: key(i + 1),
+                store_batch_eligible: true,
+                ..Default::default()
+            })
+            .collect();
+        let mut metadata = KvRequestMetadata::default();
+        metadata.request_type = RequestType::Analyze;
+        metadata.store_type = StoreType::TiKv;
+        metadata.data = Some(vec![7; 8].into());
+        metadata.start_ts = 100;
+        metadata.paging.enabled = false;
+        metadata.paging.size_bytes = 0;
+        metadata.store_batch_size = 2;
+        metadata.allow_batch_task_data_merge = true;
+        metadata.allow_unordered_response = true;
+        metadata.key_ranges = Some(
+            PartitionedKeyRanges::new_non_partitioned(vec![KeyRange {
+                start_key: key(0).into(),
+                end_key: key(3).into(),
+            }])
+            .into(),
+        );
+        let runtime = CopReadTaskRuntime::prepare_for_transport(
+            &metadata,
+            &topology,
+            None,
+            super::super::ReadEngineGeneration::Classic,
+            0,
+        )
+        .unwrap();
+        let counts = runtime.store_batch_counts();
+        let mut logical_order = Vec::new();
+        let mut active_attempts = BTreeMap::new();
+        for (attempt_id, task) in runtime.initial_tasks() {
+            logical_order.push(task.task_id);
+            active_attempts.insert(task.task_id, attempt_id);
+        }
+        assert_eq!(logical_order.len(), 1, "both children ride the parent RPC");
+        let cancellation = Arc::new(CancelHandle::default());
+        let call = cancellation.context();
+        let shared = Arc::new(NativeCopShared {
+            store: Arc::new(MergedBatchStore),
+            cluster_id: 0,
+            trace: None,
+            trace_parent: None,
+            event_callback: None,
+            cancellation,
+            call,
+            rpc_interceptor: Default::default(),
+            kv_context: tidb_kv::StatementKvContext::default(),
+            variables: None,
+            timeout: Duration::from_secs(60),
+            metadata: runtime.request_metadata_arc(),
+            keep_order: false,
+            snapshot_locks: Arc::default(),
+            build_task_elapsed: Duration::ZERO,
+        });
+        let mut response = NativeCopResponse {
+            shared,
+            runtime,
+            response_charge: 0,
+            logical_order,
+            active_attempts,
+            logical_index: 0,
+            closed: false,
+            backoffers: BTreeMap::new(),
+            exceeds_bound: BTreeMap::new(),
+            kv_client_stats: None,
+        };
+        let mut payloads = Vec::new();
+        while let Some(subset) = response.next().unwrap() {
+            payloads.push(subset.data);
+        }
+        assert_eq!(
+            payloads,
+            vec![prost::bytes::Bytes::from_static(b"merged-analyze-payload")],
+            "merged children must not emit empty subsets"
+        );
+        assert_eq!(counts.batched.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(counts.fallback.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
 }
