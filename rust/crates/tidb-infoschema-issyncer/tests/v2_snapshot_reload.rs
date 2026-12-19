@@ -265,3 +265,83 @@ fn snapshot_v2_full_load_followed_by_diff_preserves_shared_v2_data() {
         .table_item_by_name("campaign", "other")
         .is_some());
 }
+
+/// A backwards full reload (`VersionWentBackwards`, e.g. from a stale read
+/// whose stored schema version is older than the live cache) must build onto
+/// an isolated `Data` instead of calling `reset_before_full_load` on the
+/// shared live `Data` underneath concurrent readers of newer versions.
+#[test]
+fn backwards_v2_full_reload_does_not_tombstone_live_shared_data() {
+    tidb_planner::init();
+    tidb_vardef::SCHEMA_CACHE_SIZE.store(512 * 1024 * 1024, std::sync::atomic::Ordering::SeqCst);
+
+    let mut snap_v10 = FakeSnapshot::new();
+    snap_v10.put(
+        db_kv_key(3),
+        br#"{"id":3,"db_name":{"O":"Campaign","L":"campaign"},"charset":"utf8mb4","collate":"utf8mb4_bin","state":5}"#,
+    );
+    snap_v10.put(table_kv_key(3, 77), go_table(77, "Rows", "rows"));
+    snap_v10.commit_diff(10, &diff_json(10, ActionType::ACTION_CREATE_TABLE, 3, 77));
+
+    let mut snap_v11 = FakeSnapshot {
+        entries: snap_v10.entries.clone(),
+        ts: snap_v10.ts,
+    };
+    snap_v11.put(table_kv_key(3, 78), go_table(78, "Other", "other"));
+    snap_v11.commit_diff(11, &diff_json(11, ActionType::ACTION_CREATE_TABLE, 3, 78));
+
+    let initial = load_info_schema_for_mode(&mut snap_v11, true).unwrap();
+    let cache = InfoCache::new(initial);
+    let shared_data = Arc::clone(&cache.data);
+    let loader: Arc<dyn TableLoader> = Arc::new(FakeLoader);
+    cache.install_schema_builder(Box::new(move |loaded, _previous, is_snapshot| {
+        let mut schema = loaded.metadata_copy();
+        schema.inherit_loader_state(loaded);
+        if schema.schema_ts() == 0 {
+            schema.set_schema_ts(100);
+        }
+        let target_data = if is_snapshot && !schema.has_v2_origin() {
+            Arc::new(Data::new())
+        } else {
+            Arc::clone(&shared_data)
+        };
+        schema.init_with_db_infos_v2(target_data, Arc::clone(&loader), 512 * 1024 * 1024);
+        schema
+    }));
+    let published = cache.get_latest();
+    assert_eq!(published.schema_meta_version(), 11);
+    assert!(Arc::ptr_eq(&published.v2().unwrap().data, &cache.data));
+    assert!(published.v2().unwrap().table_item_by_name("campaign", "other").is_some());
+
+    // Simulate a backwards reload pass reading version 10 (older than live 11),
+    // which triggers `ReloadedCatalog::Full { reason: VersionWentBackwards }`.
+    let reloaded = cache.reload_with_ts(&mut snap_v10, &published).unwrap();
+    assert!(
+        matches!(
+            reloaded,
+            tidb_infoschema_issyncer::catalog_reload::ReloadedCatalog::Full { .. }
+        ),
+        "expected backwards reload to produce Full, got {reloaded:?}"
+    );
+    // Calling `upsert` with the backwards full catalog must NOT tombstone
+    // `cache.data` at version 10 and must NOT replace published v11.
+    let old_catalog = reloaded.catalog().expect("full catalog").clone();
+    assert!(!cache.upsert(old_catalog), "older version must not replace published v11");
+
+    // Both the cached v10 image and live v11 must be intact, and v10 must be
+    // backed by an isolated `Data` (never mutating `cache.data`).
+    let cached_v10 = cache
+        .load_with_ts(&mut snap_v10, 16)
+        .expect("historical v10 cached for snapshot reads");
+    assert!(
+        !Arc::ptr_eq(&cached_v10.v2().unwrap().data, &cache.data),
+        "backwards full reload must use an isolated V2 Data, not shared live Data"
+    );
+    assert!(cached_v10.v2().unwrap().table_item_by_name("campaign", "rows").is_some());
+    assert!(cached_v10.v2().unwrap().table_item_by_name("campaign", "other").is_none());
+    let live_v11 = cache.get_latest();
+    assert_eq!(live_v11.schema_meta_version(), 11);
+    assert!(Arc::ptr_eq(&live_v11.v2().unwrap().data, &cache.data));
+    assert!(live_v11.v2().unwrap().table_item_by_name("campaign", "rows").is_some());
+    assert!(live_v11.v2().unwrap().table_item_by_name("campaign", "other").is_some());
+}

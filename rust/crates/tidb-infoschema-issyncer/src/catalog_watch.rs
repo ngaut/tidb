@@ -650,7 +650,15 @@ impl InfoCache {
             }
         }
         if let Some(catalog) = reloaded.catalog() {
-            let built = self.build(catalog.clone(), Some(&base), false);
+            // A backwards full reload (`VersionWentBackwards`, e.g. from a
+            // stale read whose stored version is older than `base`) must build
+            // onto an isolated V2 `Data` so it never calls
+            // `reset_before_full_load` on the shared live `Data` underneath
+            // concurrent readers of newer versions.
+            let is_backwards_full = matches!(&reloaded, ReloadedCatalog::Full { .. })
+                && !changed
+                && catalog.schema_meta_version() < base.schema_meta_version();
+            let built = self.build(catalog.clone(), Some(&base), is_backwards_full);
             let mut versions = self
                 .historical
                 .lock()
@@ -665,7 +673,9 @@ impl InfoCache {
             // `Data`, resetting it under readers of the published image).
             if changed && built.schema_commit_ts() > 0 {
                 versions.upsert(Arc::clone(&built), built.schema_commit_ts());
-            } else {
+            } else if self.shares_v2_data(&built)
+                || built.schema_meta_version() < base.schema_meta_version()
+            {
                 versions.insert(Arc::clone(&built), built.schema_commit_ts());
             }
             versions.resize(self.capacity.load(Ordering::Relaxed));
@@ -710,13 +720,16 @@ impl InfoCache {
             .loading
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let latest = self.get_latest();
+        let is_older = catalog.schema_meta_version() < latest.schema_meta_version()
+            && catalog.uses_infoschema_v2() == latest.uses_infoschema_v2();
         let built = self
             .cached_version(catalog.schema_meta_version())
             .filter(|cached| {
                 cached.uses_infoschema_v2() == catalog.uses_infoschema_v2()
-                    && self.shares_v2_data(cached)
+                    && (is_older || self.shares_v2_data(cached))
             })
-            .unwrap_or_else(|| self.build(catalog, Some(&self.get_latest()), false));
+            .unwrap_or_else(|| self.build(catalog, Some(&latest), is_older));
         let version = built.schema_meta_version();
         self.check_old_versions(version);
         // Keep admission, the version check and publication under one lock
