@@ -108,8 +108,10 @@ use tidb_infoschema::SessionExtendedInfoSchema;
 /// after publication instead.
 pub type PublishHook = Box<dyn Fn(&SessionExtendedInfoSchema) + Send + Sync>;
 
-/// Its `bool` is Go `LoadWithTS`'s `isSnapshot`: the image is built for a
-/// snapshot read, not for publication.
+/// Its `bool` isolates non-publishing or backwards full builds into their own
+/// `infoschema_v2::Data`: Go `LoadWithTS`'s `isSnapshot` builds for snapshot
+/// reads as well as lagging full reloads whose `version < latest` would
+/// otherwise overwrite the shared published `Data`.
 pub type SchemaBuilder = Box<
     dyn Fn(&SessionExtendedInfoSchema, Option<&SessionExtendedInfoSchema>, bool) -> SessionExtendedInfoSchema
         + Send
@@ -135,6 +137,10 @@ pub struct InfoCache {
     /// statement asks whether its catalog is still the latest, and reads
     /// one word for it.
     published_version: std::sync::atomic::AtomicI64,
+    /// [`Self::published`]'s schema reader timestamp, stored after it
+    /// alongside [`Self::published_version`] so every statement checks both
+    /// without touching `ArcSwap`'s debt slots.
+    published_ts: std::sync::atomic::AtomicU64,
     historical: Mutex<tidb_infoschema::cache::InfoCache>,
     capacity: AtomicUsize,
     gc_store: RwLock<Option<Arc<dyn tidb_kv::kv_storage::Storage>>>,
@@ -179,6 +185,7 @@ impl InfoCache {
             cross_ks: false,
             legacy_next_gen: std::sync::OnceLock::new(),
             published_version: std::sync::atomic::AtomicI64::new(built.schema_meta_version()),
+            published_ts: std::sync::atomic::AtomicU64::new(built.schema_ts()),
             published: arc_swap::ArcSwap::new(Arc::clone(&built)),
             historical: Mutex::new(historical),
             capacity: AtomicUsize::new(16),
@@ -294,13 +301,14 @@ impl InfoCache {
     /// Go's loader building one version's `InfoSchema`.
     /// `previous` is an image this cache's builder built, whose schemas the
     /// new one may take over (an image held before the builder was installed
-    /// has no tables to give). `is_snapshot` is Go `LoadWithTS`'s: a build
-    /// for a snapshot read.
+    /// has no tables to give). `isolate_full_load` is true for Go
+    /// `LoadWithTS`'s `isSnapshot` builds and for backwards full reloads
+    /// (`version < latest`) that must not overwrite the shared V2 `Data`.
     fn build(
         &self,
         loaded: SessionExtendedInfoSchema,
         previous: Option<&SessionExtendedInfoSchema>,
-        is_snapshot: bool,
+        isolate_full_load: bool,
     ) -> Arc<SessionExtendedInfoSchema> {
         let builder = self
             .builder
@@ -308,7 +316,7 @@ impl InfoCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Arc::new(match builder.as_ref() {
             Some(build) => {
-                let mut built = build(&loaded, previous, is_snapshot);
+                let mut built = build(&loaded, previous, isolate_full_load);
                 // Go `IsV2(is)` is what the image is: a catalog loaded as V1
                 // and rebuilt V2 must say so, or the loader takes it for a
                 // V1/V2 switch and full-loads its version into `Data` again.
@@ -393,11 +401,23 @@ impl InfoCache {
         self.published_version.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Publishes `schema` as the latest, then its version.
+    /// Publishes `schema` as the latest, then its timestamp and version.
     fn publish(&self, schema: Arc<SessionExtendedInfoSchema>) {
         let version = schema.schema_meta_version();
+        let ts = schema.schema_ts();
         self.published.store(schema);
+        self.published_ts.store(ts, std::sync::atomic::Ordering::Release);
         self.published_version.store(version, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Published `(schema_meta_version, schema_ts)` read from atomic words
+    /// without touching `ArcSwap`'s debt slots or cloning a V2 schema.
+    #[must_use]
+    pub fn latest_schema_version_and_ts(&self) -> (i64, u64) {
+        (
+            self.published_version.load(std::sync::atomic::Ordering::Acquire),
+            self.published_ts.load(std::sync::atomic::Ordering::Acquire),
+        )
     }
 
     /// The index view of [`Self::get_latest`], read without taking a copy
@@ -527,7 +547,12 @@ impl InfoCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for &empty in built.empty_schema_versions() { versions.insert_empty_schema_version(empty); }
         let found = versions.get_by_version(version).unwrap_or_else(|| {
-            versions.insert(built.clone(), schema_ts);
+            // An isolated V2 snapshot full load (`!shares_v2_data`) for a
+            // version >= latest must not enter the live version history, or
+            // subsequent diff/publication reloads would detach from `self.data`.
+            if self.shares_v2_data(&built) || version < latest.schema_meta_version() {
+                versions.insert(built.clone(), schema_ts);
+            }
             built
         });
         // A concurrent request may have resized while storage was loading.
@@ -543,14 +568,24 @@ impl InfoCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(row_ids);
     }
 
+    /// Whether `schema` is either V1 or a V2 image backed by this cache's
+    /// shared live `Data` (as opposed to an isolated snapshot full load).
+    fn shares_v2_data(&self, schema: &SessionExtendedInfoSchema) -> bool {
+        schema
+            .v2()
+            .is_none_or(|v2| Arc::ptr_eq(&v2.data, &self.data))
+    }
+
     /// The historical cache's `get_latest` as the loader's diff base: a worker can
-    /// cache a newer image before the domain publishes it to sessions.
+    /// cache a newer image before the domain publishes it to sessions. Isolated
+    /// snapshot full loads (`!shares_v2_data`) are skipped so diffs always
+    /// extend the shared V2 `Data`.
     fn latest_cached(&self) -> Arc<SessionExtendedInfoSchema> {
         let latest = self
             .historical
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_latest();
+            .get_latest_matching(|schema| self.shares_v2_data(schema));
         latest.unwrap_or_else(|| self.get_latest())
     }
 
@@ -604,11 +639,15 @@ impl InfoCache {
         if !changed {
             if let Some(found) = self
                 .cached_version(version)
-                .filter(|schema| schema.uses_infoschema_v2() == use_v2)
+                .filter(|schema| {
+                    schema.uses_infoschema_v2() == use_v2 && self.shares_v2_data(schema)
+                })
             {
-                return Ok(ReloadedCatalog::Cached {
-                    catalog: (*found).clone(),
-                });
+                let mut catalog = (*found).clone();
+                if catalog.is_v2() {
+                    catalog.set_schema_ts(snapshot.start_ts());
+                }
+                return Ok(ReloadedCatalog::Cached { catalog });
             }
         }
         let reloaded = if changed {
@@ -645,7 +684,15 @@ impl InfoCache {
             }
         }
         if let Some(catalog) = reloaded.catalog() {
-            let built = self.build(catalog.clone(), Some(&base), false);
+            // A backwards full reload (`VersionWentBackwards`, e.g. from a
+            // stale read whose stored version is older than `base`) must build
+            // onto an isolated V2 `Data` so it never calls
+            // `reset_before_full_load` on the shared live `Data` underneath
+            // concurrent readers of newer versions.
+            let is_backwards_full = matches!(&reloaded, ReloadedCatalog::Full { .. })
+                && !changed
+                && catalog.schema_meta_version() < base.schema_meta_version();
+            let built = self.build(catalog.clone(), Some(&base), is_backwards_full);
             let mut versions = self
                 .historical
                 .lock()
@@ -660,7 +707,9 @@ impl InfoCache {
             // `Data`, resetting it under readers of the published image).
             if changed && built.schema_commit_ts() > 0 {
                 versions.upsert(Arc::clone(&built), built.schema_commit_ts());
-            } else {
+            } else if self.shares_v2_data(&built)
+                || built.schema_meta_version() < base.schema_meta_version()
+            {
                 versions.insert(Arc::clone(&built), built.schema_commit_ts());
             }
             versions.resize(self.capacity.load(Ordering::Relaxed));
@@ -705,10 +754,16 @@ impl InfoCache {
             .loading
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let latest = self.get_latest();
+        let is_older = catalog.schema_meta_version() < latest.schema_meta_version()
+            && catalog.uses_infoschema_v2() == latest.uses_infoschema_v2();
         let built = self
             .cached_version(catalog.schema_meta_version())
-            .filter(|cached| cached.uses_infoschema_v2() == catalog.uses_infoschema_v2())
-            .unwrap_or_else(|| self.build(catalog, Some(&self.get_latest()), false));
+            .filter(|cached| {
+                cached.uses_infoschema_v2() == catalog.uses_infoschema_v2()
+                    && (is_older || self.shares_v2_data(cached))
+            })
+            .unwrap_or_else(|| self.build(catalog, Some(&latest), is_older));
         let version = built.schema_meta_version();
         self.check_old_versions(version);
         // Keep admission, the version check and publication under one lock

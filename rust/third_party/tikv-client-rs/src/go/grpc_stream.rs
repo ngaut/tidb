@@ -31,15 +31,18 @@ pub type RawOpen = BoxFuture<'static, Result<RawStream, Status>>;
 /// big-endian).
 const PREFIX_LEN: usize = 5;
 
+/// Drop a drained stream read buffer once it grew past this size so a single
+/// multi-megabyte response does not stay pinned on a long-lived stream.
+const MAX_RETAINED_BUF_CAPACITY: usize = 64 * 1024;
+
 /// The client's half that writes messages (grpc-go `clientStream.SendMsg`).
 pub(crate) struct GrpcWriter {
     send: h2::SendStream<Bytes>,
-    buf: BytesMut,
 }
 
 impl GrpcWriter {
     pub(crate) fn new(send: h2::SendStream<Bytes>) -> Self {
-        Self { send, buf: BytesMut::new() }
+        Self { send }
     }
 
     /// Encodes `message` with its gRPC prefix and hands it to the stream once
@@ -50,13 +53,13 @@ impl GrpcWriter {
         let len = message.encoded_len();
         let prefix_len = u32::try_from(len)
             .map_err(|_| Status::resource_exhausted(format!("message of {len} bytes exceeds the gRPC limit")))?;
-        self.buf.reserve(PREFIX_LEN + len);
-        self.buf.put_u8(0);
-        self.buf.put_u32(prefix_len);
+        let mut buf = BytesMut::with_capacity(PREFIX_LEN + len);
+        buf.put_u8(0);
+        buf.put_u32(prefix_len);
         message
-            .encode(&mut self.buf)
+            .encode(&mut buf)
             .map_err(|error| Status::internal(error.to_string()))?;
-        let frame = self.buf.split().freeze();
+        let frame = buf.freeze();
         if self.send.capacity() == 0 {
             self.send.reserve_capacity(frame.len());
             while self.send.capacity() == 0 {
@@ -126,26 +129,36 @@ fn decode_buffered<M: prost::Message + Default>(
     if buf.len() < PREFIX_LEN + len {
         return None;
     }
-    buf.advance(PREFIX_LEN);
-    let message = buf.split_to(len).freeze();
-    if compressed == 0 {
-        return Some(M::decode(message).map_err(|error| Status::internal(error.to_string())));
+    // Decode from a borrowed slice instead of `buf.split_to(len).freeze()` so
+    // `prost::bytes::Bytes` fields own exact-sized allocations rather than
+    // pinning this long-lived stream's `BytesMut` slab and ratcheting its
+    // capacity across refills.
+    let result = {
+        let payload = &buf[PREFIX_LEN..PREFIX_LEN + len];
+        if compressed == 0 {
+            M::decode(payload).map_err(|error| Status::internal(error.to_string()))
+        } else if !gzip {
+            Err(Status::internal("a compressed message on a stream without grpc-encoding"))
+        } else {
+            let mut plain = Vec::new();
+            let read = std::io::Read::read_to_end(
+                &mut std::io::Read::take(flate2::read::GzDecoder::new(payload), (max_message_size as u64).saturating_add(1)),
+                &mut plain,
+            );
+            match read {
+                Err(error) => Err(Status::internal(format!("gzip decompression failed: {error}"))),
+                Ok(plain_len) if plain_len > max_message_size => Err(Status::out_of_range(format!(
+                    "decompressed message length too large: the limit is {max_message_size} bytes"
+                ))),
+                Ok(_) => M::decode(&plain[..]).map_err(|error| Status::internal(error.to_string())),
+            }
+        }
+    };
+    buf.advance(PREFIX_LEN + len);
+    if buf.is_empty() && buf.capacity() > MAX_RETAINED_BUF_CAPACITY {
+        *buf = BytesMut::new();
     }
-    if !gzip {
-        return Some(Err(Status::internal("a compressed message on a stream without grpc-encoding")));
-    }
-    let mut plain = Vec::new();
-    let read = std::io::Read::read_to_end(
-        &mut std::io::Read::take(flate2::read::GzDecoder::new(&message[..]), (max_message_size as u64).saturating_add(1)),
-        &mut plain,
-    );
-    match read {
-        Err(error) => Some(Err(Status::internal(format!("gzip decompression failed: {error}")))),
-        Ok(len) if len > max_message_size => Some(Err(Status::out_of_range(format!(
-            "decompressed message length too large: the limit is {max_message_size} bytes"
-        )))),
-        Ok(_) => Some(M::decode(&plain[..]).map_err(|error| Status::internal(error.to_string()))),
-    }
+    Some(result)
 }
 
 impl<M: prost::Message + Default> Stream for GrpcReader<M> {
@@ -292,5 +305,55 @@ mod tests {
         let mut buf = frame(&[]);
         buf[0] = 1;
         assert_eq!(decode_buffered::<Get>(&mut buf, usize::MAX, false).unwrap().unwrap_err().code(), tonic::Code::Internal);
+    }
+
+    /// Retaining a small decoded `Bytes` field from a stream that also carries
+    /// large messages must neither pin the stream buffer's slab nor ratchet
+    /// `buf`'s capacity across repeated refills.
+    #[test]
+    fn decode_buffered_does_not_pin_shared_slab_or_ratchet_capacity() {
+        use prost::Message as _;
+        let mut buf = BytesMut::new();
+        let mut retained: Vec<Bytes> = Vec::new();
+        let large_payload = vec![b'x'; 512 * 1024];
+        let small_payload = vec![b'y'; 64];
+        let large = crate::proto::coprocessor::Response {
+            data: Bytes::from(large_payload),
+            ..Default::default()
+        };
+        let small = crate::proto::coprocessor::Response {
+            data: Bytes::from(small_payload),
+            ..Default::default()
+        };
+        let large_wire = frame(&large.encode_to_vec());
+        let small_wire = frame(&small.encode_to_vec());
+
+        for _ in 0..16 {
+            buf.extend_from_slice(&large_wire);
+            let decoded_large =
+                decode_buffered::<crate::proto::coprocessor::Response>(&mut buf, usize::MAX, false)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(decoded_large.data.len(), 512 * 1024);
+            drop(decoded_large);
+
+            buf.extend_from_slice(&small_wire);
+            let decoded_small =
+                decode_buffered::<crate::proto::coprocessor::Response>(&mut buf, usize::MAX, false)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(decoded_small.data.len(), 64);
+            assert!(
+                decoded_small.data.is_unique(),
+                "decoded Bytes field must not share the long-lived GrpcReader slab"
+            );
+            retained.push(decoded_small.data);
+            assert!(
+                buf.capacity() <= 64 * 1024,
+                "drained GrpcReader buffer retained oversized capacity: {}",
+                buf.capacity()
+            );
+        }
+        assert_eq!(retained.len(), 16);
     }
 }

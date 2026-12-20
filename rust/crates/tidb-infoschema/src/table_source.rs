@@ -838,6 +838,20 @@ impl LatestIndexSchema {
             self.lazy.as_ref()?.table_by_id(id, None).map(|t| t.info.read().indices.iter_deref().collect())
         })
     }
+
+    /// Rebinds V2 lazy handles to `v2`'s refreshed timestamp without
+    /// re-walking or re-locking the schema's table metadata.
+    pub(crate) fn with_v2_reader(&self, v2: crate::infoschema_v2::InfoSchemaV2) -> std::sync::Arc<Self> {
+        let mut codec = (*self.codec).clone();
+        codec.set_lazy_reader(Some(v2.clone()));
+        std::sync::Arc::new(Self {
+            schema_meta_version: self.schema_meta_version,
+            table_indexes: self.table_indexes.clone(),
+            lazy: Some(v2),
+            codec: std::sync::Arc::new(codec),
+            resource_group_burst_limits: self.resource_group_burst_limits.clone(),
+        })
+    }
 }
 
 /// Go `sctx.GetLatestInfoSchema()` as `metabuild.WithInfoSchema` keeps it

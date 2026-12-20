@@ -43,6 +43,10 @@ pub use schema_following::{
 };
 
 const PRODUCTION_CONTROL_PLANE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Go `tikv.ReadTimeoutMedium` (60s): schema reload reads from TiKV must not
+/// expire on the 5s etcd control-plane dial budget under transient TiKV load.
+const PRODUCTION_CATALOG_RELOAD_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Applies `config`'s account policies to `users` (Go `main.go`
 /// `setGlobalVars`).
 pub fn apply_account_policies(

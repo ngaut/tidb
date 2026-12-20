@@ -449,6 +449,10 @@ impl<R: CopTaskSource> tidb_kv::Response for CopIterator<R> {
         })
     }
 
+    fn store_batch_counts(&self) -> Option<Arc<tidb_kv::StoreBatchCounts>> {
+        self.store_batch.clone()
+    }
+
     fn limiter_wait_stats(&self) -> tidb_kv::LimiterWaitStats {
         let mut stats = self.limiter_wait;
         match &self.driver {

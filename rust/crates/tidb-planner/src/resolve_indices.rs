@@ -275,6 +275,14 @@ impl ResolveIndicesItself for PhysicalIndexJoin {
         }
         let outer = child_schema(&self.base, 1 - self.inner_child_idx)?;
         let inner = child_schema(&self.base, self.inner_child_idx)?;
+        let left = child_schema(&self.base, 0)?;
+        let right = child_schema(&self.base, 1)?;
+        for col in &mut self.left_join_keys {
+            bind_column(col, left)?;
+        }
+        for col in &mut self.right_join_keys {
+            bind_column(col, right)?;
+        }
         for col in self
             .outer_join_keys
             .iter_mut()
@@ -643,10 +651,27 @@ impl ResolveIndicesItself for PhysicalPlan {
                 }
             }
             Self::IndexMergeReader(op) => { let op = &mut **op;
-                let input =
-                    op.base.base.schema().ok_or_else(|| {
+                let input = op
+                    .base
+                    .base
+                    .schema()
+                    .cloned()
+                    .ok_or_else(|| {
                         PlanError::internal("IndexMergeReader has no output schema")
                     })?;
+                if input
+                    .columns
+                    .iter()
+                    .any(|column| column.virtual_expr.is_some())
+                {
+                    // Go's reader shares its table plan's schema pointer when
+                    // `TablePlan != nil`, so binding virtual columns updates
+                    // both schemas. Bind the reader schema as well so execution
+                    // (`build_index_merge_reader`) sees resolved virtual_exprs.
+                    let mut schema = input.clone();
+                    bind_virtual_columns(&mut schema.columns, &input)?;
+                    op.base.base.set_schema(Some(schema));
+                }
                 if let Some(plan) = &mut op.table_plan {
                     let schema = plan.schema().ok_or_else(|| {
                         PlanError::internal("IndexMergeReader table plan has no schema")
@@ -657,18 +682,10 @@ impl ResolveIndicesItself for PhysicalPlan {
                         .any(|column| column.virtual_expr.is_some())
                     {
                         let mut schema = schema.clone();
-                        bind_virtual_columns(&mut schema.columns, input)?;
+                        bind_virtual_columns(&mut schema.columns, &input)?;
                         plan.base_mut().base.set_schema(Some(schema));
                     }
                     plan.resolve_indices()?;
-                } else if input
-                    .columns
-                    .iter()
-                    .any(|column| column.virtual_expr.is_some())
-                {
-                    let mut schema = input.clone();
-                    bind_virtual_columns(&mut schema.columns, input)?;
-                    op.base.base.set_schema(Some(schema));
                 }
                 for plan in &mut op.partial_plans_raw {
                     plan.resolve_indices()?;

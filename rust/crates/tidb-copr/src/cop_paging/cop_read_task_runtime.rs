@@ -1252,6 +1252,41 @@ impl CopReadTaskRuntime {
             let task = pending.remove(&batch.task_id).ok_or_else(|| {
                 CopReadTaskError::OtherError(format!("task id {} not found", batch.task_id))
             })?;
+            if batch.data_merged_into_response {
+                // Go `handleBatchCopResponse`: a merge acknowledgement has no
+                // child payload because its data was already merged into the
+                // enclosing `Response.data`. Retain its execution details and
+                // processed-key counts (`worker.handleCollectExecutionInfo` +
+                // `worker.stats.append(resp.detail)`) without emitting an empty
+                // child response to the result consumer.
+                if let Some(counter) = &self.metadata.max_keys_read_counter {
+                    let processed = batch
+                        .exec_details_v2
+                        .as_ref()
+                        .and_then(|details| details.scan_detail_v2.as_ref())
+                        .map_or(0, |scan| scan.processed_versions);
+                    let total = counter
+                        .fetch_add(processed, Ordering::Relaxed)
+                        .saturating_add(processed);
+                    if self.metadata.max_keys_read > 0 && total > self.metadata.max_keys_read {
+                        return Err(CopReadTaskError::MaxKeysRead);
+                    }
+                }
+                if tidb_config::config_tree::config::get_global_config()
+                    .instance
+                    .enable_collect_execution_info
+                    .load()
+                {
+                    let runtime = collect_cop_runtime_stats_from_parts(
+                        batch.exec_details_v2.as_deref(),
+                        None,
+                        false,
+                        callee_address,
+                    );
+                    self.store_batch.push_unconsumed_runtime_stats(runtime);
+                }
+                continue;
+            }
             let region_error = batch.region_error.or_else(|| {
                 tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/batchCopRegionError")
                     .map(|_| Box::default())

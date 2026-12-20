@@ -123,6 +123,25 @@ impl CopResponseSink for StatementCopStats {
             .merge_read_pool_task_details(sample.read_pool_task_details.as_ref());
     }
 
+    fn record_unconsumed_cop_response(
+        &self,
+        _stream: u64,
+        _metadata: &SelectResultMetadata,
+        sample: &ResponseRuntimeStats,
+    ) {
+        self.exec_details.merge_cop_exec_details_borrowed(
+            sample.scan_detail.as_ref(),
+            &sample.time_detail,
+            &sample.callee_address,
+            sample.backoff_time,
+            &sample.backoff_times,
+            &sample.backoff_sleep_ns,
+            Duration::ZERO,
+        );
+        self.exec_details
+            .merge_read_pool_task_details(sample.read_pool_task_details.as_ref());
+    }
+
     fn merge_read_pool_task_details(&self, details: Option<&tikv_client::util::PoolTaskDetails>) {
         self.exec_details.merge_read_pool_task_details(details);
     }
@@ -208,6 +227,44 @@ impl CopResponseSink for RuntimeStatsCollSink {
         if let Some(inner) = &self.inner {
             inner.merge_read_pool_task_details(details);
         }
+    }
+
+    fn record_unconsumed_cop_response(
+        &self,
+        stream: u64,
+        metadata: &SelectResultMetadata,
+        sample: &ResponseRuntimeStats,
+    ) {
+        if let Some(inner) = &self.inner {
+            inner.record_unconsumed_cop_response(stream, metadata, sample);
+        }
+        // Go `updateCopRuntimeStats(..., forUnconsumedStats = true)`.
+        if metadata.root_plan_id.is_none_or(|plan_id| plan_id <= 0)
+            || (sample.callee_address.is_empty() && !sample.request_rpc_stats_present)
+        {
+            return;
+        }
+        let mut streams = self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stats = streams.entry(stream).or_insert_with(|| {
+            tidb_distsql::select_result_stats::SelectResultRuntimeStats::with_concurrency(
+                i64::try_from(metadata.dist_sql_concurrency).unwrap_or(i64::MAX),
+            )
+        });
+        stats.merge_cop_runtime_stats_borrowed(
+            sample
+                .scan_detail
+                .as_ref()
+                .map_or(0, |scan| scan.processed_keys),
+            &sample.backoff_sleep_ns,
+            sample.time_detail.process_time,
+            sample.time_detail.wait_time,
+            sample.req_stats.as_ref().map(|stats| stats.0.as_ref()),
+            sample.copr_cache_hit,
+            sample.resp_time,
+        );
     }
 
     fn record_cop_response(

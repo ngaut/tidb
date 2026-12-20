@@ -964,6 +964,77 @@ pub(crate) fn resolve_expressions(
         .collect()
 }
 
+/// Resolves an expression whose `ResolveIndices` fallback positions were bound
+/// against `right_schema` (`0..right_schema.len()`) so that it evaluates over
+/// the concatenated `[left, right]` row (`left_len..left_len + right_schema.len()`).
+fn resolve_right_by_identity_or_bound_position(
+    expression: &mut Expression,
+    right_schema: &Schema,
+    left_len: usize,
+) -> Result<(), DriverError> {
+    match expression {
+        Expression::Column(column) => {
+            let right_offset =
+                column_offset_by_identity_or_bound_position(column, right_schema).ok_or_else(
+                    || {
+                        DriverError::unsupported(
+                            "a physical expression does not resolve in its child",
+                        )
+                    },
+                )?;
+            column.index = (left_len + right_offset) as i64;
+            Ok(())
+        }
+        Expression::ScalarFunction(function) => {
+            for arg in &mut function.args {
+                resolve_right_by_identity_or_bound_position(arg, right_schema, left_len)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn resolve_right_expressions_in_merged(
+    expressions: &[Expression],
+    right_schema: &Schema,
+    left_len: usize,
+) -> Result<Vec<Expression>, DriverError> {
+    expressions
+        .iter()
+        .cloned()
+        .map(|mut expression| {
+            super::planner_bridge::materialize_physical_expression(&mut expression);
+            resolve_right_by_identity_or_bound_position(&mut expression, right_schema, left_len)?;
+            Ok(expression)
+        })
+        .collect()
+}
+
+/// Resolves a binary join equality (`EqualConditions` / `NAEQConditions`) whose
+/// left operand was bound against `left_schema` and right operand was bound
+/// against `right_schema` during `ResolveIndices`, shifting the right operand
+/// into the concatenated `[left, right]` row.
+fn resolve_join_equality_in_merged(
+    condition: &tidb_expr::scalar_function::ScalarFunction,
+    left_schema: &Schema,
+    right_schema: &Schema,
+) -> Result<Expression, DriverError> {
+    let mut expression = Expression::ScalarFunction(condition.clone());
+    super::planner_bridge::materialize_physical_expression(&mut expression);
+    let Expression::ScalarFunction(function) = &mut expression else {
+        unreachable!("materialized from ScalarFunction");
+    };
+    let [left_arg, right_arg] = function.args.as_mut_slice() else {
+        return Err(DriverError::unsupported(
+            "a physical join equality has the wrong arity",
+        ));
+    };
+    resolve_by_identity_or_bound_position(left_arg, left_schema)?;
+    resolve_right_by_identity_or_bound_position(right_arg, right_schema, left_schema.len())?;
+    Ok(expression)
+}
+
 /// Whether any access condition reads a correlated column.
 fn has_correlated_access(conditions: &[Expression]) -> bool {
     conditions
@@ -2082,10 +2153,11 @@ fn filtered_join_child(
 fn join_equality_with_null(
     left: &Column,
     right: &Column,
-    schema: &Schema,
+    left_schema: &Schema,
+    right_schema: &Schema,
     null_safe: bool,
 ) -> Result<Expression, DriverError> {
-    join_equality_with_collation(left, right, schema, null_safe, None)
+    join_equality_with_collation(left, right, left_schema, right_schema, null_safe, None)
 }
 
 /// [`join_equality_with_null`] comparing strings under `collation`, which the
@@ -2093,7 +2165,8 @@ fn join_equality_with_null(
 fn join_equality_with_collation(
     left: &Column,
     right: &Column,
-    schema: &Schema,
+    left_schema: &Schema,
+    right_schema: &Schema,
     null_safe: bool,
     collation: Option<tidb_charset::Collation>,
 ) -> Result<Expression, DriverError> {
@@ -2112,7 +2185,24 @@ fn join_equality_with_collation(
             .collation
             .set_charset_and_collation(collation.charset().name(), collation.name());
     }
-    resolve_expression(expression, schema)
+    let Expression::ScalarFunction(function) = &expression else {
+        unreachable!("new_function returns ScalarFunction");
+    };
+    resolve_join_equality_in_merged(function, left_schema, right_schema)
+}
+
+fn column_offset_by_identity_or_bound_position(
+    column: &Column,
+    schema: &Schema,
+) -> Option<usize> {
+    let at = schema.column_index(column);
+    if at >= 0 {
+        Some(at as usize)
+    } else {
+        usize::try_from(column.index)
+            .ok()
+            .filter(|&at| at < schema.len())
+    }
 }
 
 fn join_output_offsets(
@@ -2135,6 +2225,16 @@ fn join_output_offsets(
                     merged_columns
                         .get(*index)
                         .is_some_and(|column| column.unique_id == output.unique_id)
+                })
+                .or_else(|| {
+                    merged_columns
+                        .iter()
+                        .position(|column| column.unique_id == output.unique_id)
+                })
+                .or_else(|| {
+                    usize::try_from(output.index)
+                        .ok()
+                        .filter(|&index| index < merged_columns.len())
                 })
                 .ok_or_else(|| {
                     DriverError::unsupported(
@@ -2162,15 +2262,13 @@ fn physical_join_output_offsets(
             let mut offsets = schema.columns[..schema.len().saturating_sub(1)]
                 .iter()
                 .map(|output| {
-                    left_schema
-                        .columns
-                        .iter()
-                        .position(|column| column.unique_id == output.unique_id)
-                        .ok_or_else(|| {
+                    column_offset_by_identity_or_bound_position(output, left_schema).ok_or_else(
+                        || {
                             DriverError::unsupported(
                                 "semi join output is absent from its outer schema",
                             )
-                        })
+                        },
+                    )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             offsets.push(left_schema.len());
@@ -3260,7 +3358,8 @@ fn build_index_join(
             join_equality_with_collation(
                 left,
                 right,
-                &condition_schema,
+                &left_schema,
+                &right_schema,
                 join.is_null_eq.get(index).copied().unwrap_or(false),
                 collation,
             )
@@ -3550,16 +3649,18 @@ fn build_join_over_children(
             // EqualConditions, not from a freshly constructed boolean type.
             if let PhysicalPlan::HashJoin(join) = plan {
                 if let Some(condition) = join.equal_conditions.get(index) {
-                    return resolve_expression(
-                        Expression::ScalarFunction(condition.clone()),
-                        &condition_schema,
+                    return resolve_join_equality_in_merged(
+                        condition,
+                        &left_schema,
+                        &right_schema,
                     );
                 }
             }
             join_equality_with_null(
                 left,
                 right,
-                &condition_schema,
+                &left_schema,
+                &right_schema,
                 is_null_eq.get(index).copied().unwrap_or(false),
             )
         })
@@ -3574,10 +3675,7 @@ fn build_join_over_children(
         join.na_equal_conditions
             .iter()
             .map(|condition| {
-                resolve_expression(
-                    Expression::ScalarFunction(condition.clone()),
-                    &condition_schema,
-                )
+                resolve_join_equality_in_merged(condition, &left_schema, &right_schema)
             })
             .collect::<Result<Vec<_>, _>>()?
     } else {
@@ -3585,10 +3683,14 @@ fn build_join_over_children(
     };
     conditions.extend(resolve_expressions(other_conditions, &condition_schema)?);
     if preserve_left {
-        conditions.extend(resolve_expressions(left_conditions, &condition_schema)?);
+        conditions.extend(resolve_expressions(left_conditions, &left_schema)?);
     }
     if preserve_right {
-        conditions.extend(resolve_expressions(right_conditions, &condition_schema)?);
+        conditions.extend(resolve_right_expressions_in_merged(
+            right_conditions,
+            &right_schema,
+            left_schema.len(),
+        )?);
     }
     let mut executor = JoinExec::new(
         meta(ctx, plan, plan_schema(plan)?),
@@ -3968,9 +4070,7 @@ fn build_apply(
         .equal_conditions
         .iter()
         .chain(&apply.hash_join.na_equal_conditions)
-        .cloned()
-        .map(Expression::ScalarFunction)
-        .map(|condition| resolve_expression(condition, &condition_schema))
+        .map(|condition| resolve_join_equality_in_merged(condition, left.schema(), right.schema()))
         .collect::<Result<Vec<_>, _>>()?;
     conditions.extend(resolve_expressions(
         &apply.hash_join.other_conditions,
@@ -4149,17 +4249,11 @@ fn join_key_offsets(
         .iter()
         .zip(right_keys)
         .map(|(left_key, right_key)| {
-            let left = left_schema
-                .columns
-                .iter()
-                .position(|column| column.unique_id == left_key.unique_id)
+            let left = column_offset_by_identity_or_bound_position(left_key, left_schema)
                 .ok_or_else(|| {
                     DriverError::unsupported("a physical merge key is absent on the left")
                 })?;
-            let right = right_schema
-                .columns
-                .iter()
-                .position(|column| column.unique_id == right_key.unique_id)
+            let right = column_offset_by_identity_or_bound_position(right_key, right_schema)
                 .ok_or_else(|| {
                     DriverError::unsupported("a physical merge key is absent on the right")
                 })?;
@@ -5524,8 +5618,36 @@ fn build_index_merge_reader(
         .handle_cols
         .clone()
         .ok_or_else(|| DriverError::unsupported("an index merge's table scan has no handle columns"))?;
+    // Go `buildIndexMergeReader` (`builder.go:4851`): dynamically prune the
+    // table's partitions from `reader.plan_part_info` on every execution (so
+    // plan-cache hits re-evaluate `pruning_conds` with the current parameters
+    // instead of reusing a stale `dynamic_partition_access` list).
+    let dynamic_selected = if table_info.get_partition_info().is_some()
+        && !ctx.static_partition_prune()
+        && table_id == table_info.id
+        && reader.plan_part_info.is_some()
+    {
+        let pruned_pids = crate::index_reader::get_partition_ids_after_pruning(
+            catalog,
+            &table_info,
+            reader.plan_part_info.as_deref(),
+            ctx,
+        )
+        .map_err(DriverError::Exec)?;
+        Some(
+            pruned_pids
+                .into_iter()
+                .filter_map(|pid| physical_ids.iter().position(|id| *id == pid))
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        None
+    };
     for partial in &reader.partial_plans_raw {
-        let selected = index_merge_partition_indexes(partial, &table)?;
+        let selected = match &dynamic_selected {
+            Some(selected) => selected.clone(),
+            None => index_merge_partition_indexes(partial, &table)?,
+        };
         if let Some(scan) = embedded_index_scan(partial) {
             let worker = build_partial_index_worker(
                 plan,

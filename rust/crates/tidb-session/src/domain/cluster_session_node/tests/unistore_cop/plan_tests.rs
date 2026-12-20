@@ -4313,3 +4313,221 @@ fn test_clustered_primary_key_statistics_estimate_the_table_rows() {
         assert_eq!((plan[0][0].as_str(), plan[0][1].as_str()), ("TableReader", est), "{sql}: {plan:?}");
     }
 }
+
+/// Regression for BUG-60 (`tp-test` `plan_cache_multitable`): on partitioned
+/// tables in dynamic prune mode, `partition_processor` calls
+/// `apply_predicate_simplification(..., propagate_constant=false, None)`. When
+/// constant propagation folds parameterized predicates (`c_int = ? AND c_int = ?`
+/// or a DNF branch `c_int IN (?, ?, ?) AND c_int = ?`) to `FALSE`, the plan
+/// must skip the prepared plan cache rather than caching a pruned/TableDual
+/// plan that misses rows on subsequent executions with matching parameters.
+#[test]
+fn plan_cache_skips_when_partition_predicate_simplification_folds_parameters() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(7934)).unwrap();
+    for sql in [
+        "USE test",
+        "SET @@session.tidb_enable_list_partition = ON",
+        "SET @@session.tidb_partition_prune_mode = 'dynamic'",
+        "CREATE TABLE t1 (c_int INT, c_str VARCHAR(40), PRIMARY KEY (c_int), KEY(c_str)) \
+         PARTITION BY LIST COLUMNS(c_int) ( \
+           PARTITION p0 VALUES IN (1, 5, 9), \
+           PARTITION p1 VALUES IN (2, 6, 10), \
+           PARTITION p2 VALUES IN (3, 7, 11), \
+           PARTITION p3 VALUES IN (4, 8, 12))",
+        "CREATE TABLE t2 LIKE t1",
+        "INSERT INTO t1 VALUES (1, 'z'), (3, 'musing nash'), (4, 'raman'), (5, 'zzz')",
+        "INSERT INTO t2 VALUES (3, 'alpha'), (4, 'raman'), (5, 'magical taussig'), (7, 'musing nash')",
+    ] {
+        session.node_conn().execute_write(sql).unwrap();
+    }
+
+    // Case 1: conflicting equality parameters (`t2.c_int = 7 AND t2.c_int = 11`)
+    // fold to `TableDual` during partition pruning; subsequent `t2.c_int = 4 AND t2.c_int = 4`
+    // must still return the matching rows.
+    session
+        .node_conn()
+        .execute_write(
+            "PREPARE s1 FROM '(select * from t1, t2 where t2.c_int = ? and t2.c_int = ?) \
+             union all \
+             (select * from t1, t2 where t2.c_str in (?, ?, ?) or t2.c_int = ?)'",
+        )
+        .unwrap();
+    session
+        .node_conn()
+        .execute_write("SET @v0=7, @v1=11, @v2='x', @v3='y', @v4='z', @v5=9")
+        .unwrap();
+    let _ = rows(&mut session, "EXECUTE s1 USING @v0,@v1,@v2,@v3,@v4,@v5");
+    session
+        .node_conn()
+        .execute_write("SET @v0=4, @v1=4, @v2='x', @v3='y', @v4='z', @v5=9")
+        .unwrap();
+    let mut actual1 = displayed(rows(&mut session, "EXECUTE s1 USING @v0,@v1,@v2,@v3,@v4,@v5"));
+    let mut expected1 = displayed(rows(
+        &mut session,
+        "(select * from t1, t2 where t2.c_int = 4 and t2.c_int = 4) \
+         union all \
+         (select * from t1, t2 where t2.c_str in ('x', 'y', 'z') or t2.c_int = 9)",
+    ));
+    actual1.sort();
+    expected1.sort();
+    assert_eq!(actual1, expected1, "conflicting-equality prepared execution must match direct query");
+
+    // Case 2: DNF branch `t2.c_int IN (?, ?, ?) AND t2.c_int = ?` folds to FALSE
+    // for disjoint parameters and is pruned from the OR; subsequent matching
+    // parameters must still return the first branch's rows.
+    let prepared2 = "(select * from t1 right join t2 on t1.c_str >= t2.c_str \
+         where t2.c_int in (?, ?, ?) and t2.c_int = ? or t2.c_int = ? and t2.c_str = ?) \
+         union all \
+         (select * from t1 right join t2 on t1.c_str > t2.c_str \
+         where t2.c_int = ? and t1.c_int = ? and t2.c_str = ? or t2.c_int in (?, ?, ?))";
+    session
+        .node_conn()
+        .execute_write(&format!("PREPARE s2 FROM '{prepared2}'"))
+        .unwrap();
+    for sql in [
+        "SET @a1=1, @a2=2, @a3=11, @a4=5, @a5=5, @a6='magical taussig'",
+        "SET @a7=7, @a8=3, @a9='musing nash', @a10=12, @a11=9, @a12=5",
+    ] {
+        session.node_conn().execute_write(sql).unwrap();
+    }
+    let _ = rows(
+        &mut session,
+        "EXECUTE s2 USING @a1,@a2,@a3,@a4,@a5,@a6,@a7,@a8,@a9,@a10,@a11,@a12",
+    );
+    for sql in [
+        "SET @b1=3, @b2=4, @b3=11, @b4=3, @b5=5, @b6='magical taussig'",
+        "SET @b7=7, @b8=3, @b9='musing nash', @b10=12, @b11=9, @b12=5",
+    ] {
+        session.node_conn().execute_write(sql).unwrap();
+    }
+    let mut actual2 = displayed(rows(
+        &mut session,
+        "EXECUTE s2 USING @b1,@b2,@b3,@b4,@b5,@b6,@b7,@b8,@b9,@b10,@b11,@b12",
+    ));
+    let mut expected2 = displayed(rows(
+        &mut session,
+        "(select * from t1 right join t2 on t1.c_str >= t2.c_str \
+         where t2.c_int in (3, 4, 11) and t2.c_int = 3 or t2.c_int = 5 and t2.c_str = 'magical taussig') \
+         union all \
+         (select * from t1 right join t2 on t1.c_str > t2.c_str \
+         where t2.c_int = 7 and t1.c_int = 3 and t2.c_str = 'musing nash' or t2.c_int in (12, 9, 5))",
+    ));
+    actual2.sort();
+    expected2.sort();
+    assert_eq!(actual2, expected2, "DNF-branch prepared execution must match direct query");
+}
+
+/// Regression for BUG-62 (`schrddl-sql` `Error 1105: a physical merge key is
+/// absent on the left`): after `resolve_indices` binds `Column.index`,
+/// `post_optimize::eliminate_physical_projection` can drop a strict positional
+/// identity projection whose output schema has new `unique_id`s (e.g., an
+/// aliased derived table `SELECT lower(c) AS r0, c AS r1, c AS r2 FROM t
+/// ORDER BY r0, r1, r2` joined on `r1`). `join_key_offsets` and
+/// `join_output_offsets` in `physical_builder` must fall back to the bound
+/// `Column.index` (just like `resolve_by_identity_or_bound_position` and Go's
+/// `executorBuilder`) instead of failing when the eliminated alias `unique_id`
+/// is no longer in the child schema.
+#[test]
+fn join_over_eliminated_alias_projection_uses_bound_key_and_output_positions() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(7935)).unwrap();
+    for sql in [
+        "USE test",
+        "CREATE TABLE tf77 (col_2 INT, col_6 VARCHAR(64), KEY(col_6))",
+        "CREATE TABLE t819 (col_42 VARCHAR(64), KEY idx_15 (col_42))",
+        "INSERT INTO tf77 VALUES (10, 'abc'), (20, 'def')",
+        "INSERT INTO t819 VALUES ('abc'), ('def')",
+    ] {
+        session.node_conn().execute_write(sql).unwrap();
+    }
+    for hint in ["HASH_JOIN(st_29)", "MERGE_JOIN(st_29)", "INL_JOIN(st_29)"] {
+        let sql = format!(
+            "SELECT /*+ {hint} */ tf77.col_2 AS r0, st_29.r1 \
+             FROM tf77 \
+             JOIN ( \
+               SELECT /*+ USE_INDEX(t819, idx_15) */ \
+                 lower(t819.col_42) AS r0, \
+                 t819.col_42 AS r1, \
+                 t819.col_42 AS r2 \
+               FROM t819 \
+               ORDER BY r0, r1, r2 \
+             ) st_29 ON tf77.col_6 = st_29.r1 \
+             WHERE st_29.r0 IS NULL OR st_29.r0 IN ('abc', 'xyz')"
+        );
+        let got = displayed(rows(&mut session, &sql));
+        assert_eq!(got, vec![vec!["10", "abc"]], "hint={hint}");
+
+        // Exercise `right_index = 0` (`st_29.r0`) != `left_index = 1`
+        // (`tf77.col_6`, while `left[0]` is `tf77.col_2 = 10`) so right-side
+        // fallback indices must be shifted by `+ left_schema.len()`.
+        let shifted_key_sql = format!(
+            "SELECT /*+ {hint} */ tf77.col_2, st_29.r0, st_29.r2 \
+             FROM tf77 \
+             JOIN ( \
+               SELECT /*+ USE_INDEX(t819, idx_15) */ \
+                 lower(t819.col_42) AS r0, \
+                 t819.col_42 AS r1, \
+                 t819.col_42 AS r2 \
+               FROM t819 \
+               ORDER BY r0, r1, r2 \
+             ) st_29 ON tf77.col_6 = st_29.r0 \
+             WHERE st_29.r2 = 'abc'"
+        );
+        let got = displayed(rows(&mut session, &shifted_key_sql));
+        assert_eq!(got, vec![vec!["10", "abc", "abc"]], "shifted hint={hint}");
+    }
+    // Exercise `preserve_right` (`RIGHT JOIN`) with `right_conditions` over an
+    // eliminated right-side alias projection, plus null-aware anti-semi join
+    // (`NOT IN` -> `na_equal_conditions`).
+    let right_outer_sql = "SELECT /*+ HASH_JOIN(st_29) */ tf77.col_2, st_29.r0 \
+        FROM tf77 \
+        RIGHT JOIN ( \
+          SELECT /*+ USE_INDEX(t819, idx_15) */ \
+            lower(t819.col_42) AS r0, \
+            t819.col_42 AS r1, \
+            t819.col_42 AS r2 \
+          FROM t819 \
+          ORDER BY r0, r1, r2 \
+        ) st_29 ON tf77.col_6 = st_29.r0 AND st_29.r0 = 'abc' \
+        ORDER BY st_29.r0";
+    assert_eq!(
+        displayed(rows(&mut session, right_outer_sql)),
+        vec![vec!["10", "abc"], vec!["NULL", "def"]]
+    );
+    let naaj_sql = "SELECT tf77.col_2 FROM tf77 \
+        WHERE tf77.col_6 NOT IN ( \
+          SELECT st_29.r0 FROM ( \
+            SELECT /*+ USE_INDEX(t819, idx_15) */ \
+              lower(t819.col_42) AS r0, \
+              t819.col_42 AS r1 \
+            FROM t819 \
+            WHERE t819.col_42 = 'abc' \
+            ORDER BY r0, r1 \
+          ) st_29 \
+        )";
+    assert_eq!(displayed(rows(&mut session, naaj_sql)), vec![vec!["20"]]);
+    // Also test JSON column join matching schrddl-sql's exact shape.
+    for sql in [
+        "CREATE TABLE tf_json (col_2 INT, col_6 JSON)",
+        "CREATE TABLE t_json (col_42 JSON, KEY idx_j ((CAST(col_42 AS UNSIGNED ARRAY))))",
+        "INSERT INTO tf_json VALUES (42, '[16715594238101221357]')",
+        "INSERT INTO t_json VALUES ('[16715594238101221357]')",
+    ] {
+        session.node_conn().execute_write(sql).unwrap();
+    }
+    let json_sql = "SELECT /*+ INL_JOIN(st_29) */ tf_json.col_2 AS r0 \
+        FROM tf_json \
+        JOIN ( \
+          SELECT /*+ USE_INDEX(t_json, idx_j) */ \
+            lower(t_json.col_42) AS r0, \
+            t_json.col_42 AS r1, \
+            t_json.col_42 AS r2 \
+          FROM t_json \
+          WHERE NOT(NOT(JSON_CONTAINS(t_json.col_42, '16715594238101221357'))) \
+          ORDER BY r0, r1, r2 \
+        ) st_29 ON tf_json.col_6 = st_29.r1 \
+        WHERE ISNULL(st_29.r0) OR st_29.r0 IN ('[16715594238101221357]', 'other')";
+    let got = displayed(rows(&mut session, json_sql));
+    assert_eq!(got, vec![vec!["42"]]);
+}

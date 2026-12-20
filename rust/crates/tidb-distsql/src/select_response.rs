@@ -59,6 +59,17 @@ pub trait CopResponseSink: Send + Sync + fmt::Debug {
         execution_summaries: &[ExecutorExecutionSummary],
     );
 
+    /// Go `selectResult.closeImpl`'s `CollectUnconsumedCopRuntimeStats` loop
+    /// (`forUnconsumedStats = true`): records generic RPC/scan/time details
+    /// without inventing a response-summary expectation.
+    fn record_unconsumed_cop_response(
+        &self,
+        _stream: u64,
+        _metadata: &SelectResultMetadata,
+        _sample: &ResponseRuntimeStats,
+    ) {
+    }
+
     /// Go `selectResult.closeImpl`: the select result `stream` (the id its
     /// responses were recorded under) closed.
     fn close_select_result(
@@ -115,6 +126,13 @@ impl SelectResponseSource {
         match self {
             Self::Channel(_) => LimiterWaitStats::default(),
             Self::Query(source) => source.limiter_wait_stats(),
+        }
+    }
+
+    fn collect_unconsumed_cop_runtime_stats(&self) -> Vec<ResponseRuntimeStats> {
+        match self {
+            Self::Channel(_) => Vec::new(),
+            Self::Query(source) => source.collect_unconsumed_cop_runtime_stats(),
         }
     }
 
@@ -965,6 +983,33 @@ impl SelectResponseIter {
             return;
         }
         self.close_reported = true;
+        let unconsumed = self.source.collect_unconsumed_cop_runtime_stats();
+        for sample in &unconsumed {
+            if let (Some(binding), Some(sink)) =
+                (&self.runtime_stats_binding, &self.cop_response_sink)
+            {
+                if binding.collector_enabled {
+                    sink.record_unconsumed_cop_response(
+                        self.stream_id,
+                        &binding.metadata,
+                        sample,
+                    );
+                }
+            }
+            if let Some(binding) = &self.runtime_stats_binding {
+                self.runtime_stats.update(
+                    &binding.metadata,
+                    binding.collector_enabled,
+                    &sample.callee_address,
+                    sample.request_rpc_stats_present,
+                    sample
+                        .backoff_sleep_ns
+                        .iter()
+                        .map(|(kind, nanos)| (kind.clone(), *nanos)),
+                    &[],
+                );
+            }
+        }
         let cop_info = self.source.cop_info();
         let mut limiter_wait = self.runtime_stats.limiter_wait;
         limiter_wait.merge(self.source.limiter_wait_stats());

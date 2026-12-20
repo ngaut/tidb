@@ -202,6 +202,20 @@ impl<R: QueryResponse> QuerySelectResult<R> {
             Some(response) => response.close(),
             None => Ok(()),
         };
+        // Go `selectResult.closeAnalyze`: merge unconsumed CopRuntimeStats
+        // (such as store-batched child merge acknowledgements) before
+        // computing the Analyze scan-byte estimate.
+        if self.raw_runtime_stats.is_some() {
+            let unconsumed = self
+                .response
+                .as_ref()
+                .map_or_else(Vec::new, |response| {
+                    response.collect_unconsumed_cop_runtime_stats()
+                });
+            for runtime in &unconsumed {
+                self.record_cop_runtime_stats_for_raw(runtime);
+            }
+        }
         // Go `selectResult.close`: one logical Analyze request's scan-byte
         // estimate, from its merged raw scan details.
         if let Some(raw) = &self.raw_runtime_stats {

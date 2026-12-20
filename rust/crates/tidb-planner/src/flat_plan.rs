@@ -935,6 +935,7 @@ fn physical_operator_name(plan: &PhysicalPlan) -> &str {
 fn physical_access(
     plan: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
+    statement_context: Option<&StmtContext>,
     hypo_indexes: Option<&tidb_variable::hypo_index::HypoIndexes>,
 ) -> Option<AccessObject> {
     match plan {
@@ -946,7 +947,18 @@ fn physical_access(
             let objects = reader
                 .table_scan_and_partition_infos
                 .iter()
-                .filter_map(|info| info.table_scan.dynamic_partition_access.clone())
+                .filter_map(|info| {
+                    let base = info.table_scan.dynamic_partition_access.as_ref()?;
+                    Some(compute_dynamic_partition_access_object(
+                        base,
+                        info.table_scan.table.as_ref(),
+                        info.phys_plan_part_info
+                            .as_deref()
+                            .or(info.table_scan.plan_part_info.as_deref()),
+                        catalog,
+                        statement_context,
+                    ))
+                })
                 .collect::<Vec<_>>();
             Some(AccessObject::DynamicPartitions(
                 tidb_planner_core_access::DynamicPartitionAccessObjects(objects),
@@ -955,19 +967,47 @@ fn physical_access(
         PhysicalPlan::TableReader(reader) => reader
             .table_plan
             .as_deref()
-            .and_then(dynamic_partition_access),
+            .and_then(|sub| {
+                dynamic_partition_access(
+                    sub,
+                    reader.plan_part_info.as_deref(),
+                    catalog,
+                    statement_context,
+                )
+            }),
         PhysicalPlan::IndexReader(reader) => reader
             .index_plan
             .as_deref()
-            .and_then(dynamic_partition_access),
+            .and_then(|sub| {
+                dynamic_partition_access(
+                    sub,
+                    reader.plan_part_info.as_deref(),
+                    catalog,
+                    statement_context,
+                )
+            }),
         PhysicalPlan::IndexLookUpReader(reader) => reader
             .index_plan
             .as_deref()
-            .and_then(dynamic_partition_access),
+            .and_then(|sub| {
+                dynamic_partition_access(
+                    sub,
+                    reader.plan_part_info.as_deref(),
+                    catalog,
+                    statement_context,
+                )
+            }),
         PhysicalPlan::IndexMergeReader(reader) => reader
             .table_plan
             .as_deref()
-            .and_then(dynamic_partition_access),
+            .and_then(|sub| {
+                dynamic_partition_access(
+                    sub,
+                    reader.plan_part_info.as_deref(),
+                    catalog,
+                    statement_context,
+                )
+            }),
         // Go `PhysicalTableScan.AccessObject` names the scan's own `Table.Name.O`
         // (or its alias); a cluster table has no stored table to look up.
         PhysicalPlan::TableScan(scan)
@@ -1062,10 +1102,110 @@ fn physical_access(
     }
 }
 
-fn dynamic_partition_access(plan: &PhysicalPlan) -> Option<AccessObject> {
+fn compute_dynamic_partition_access_object(
+    base: &tidb_planner_core_access::DynamicPartitionAccessObject,
+    table: Option<&tidb_model::GoShared<tidb_model::TableInfo>>,
+    part_info: Option<&tidb_planner_core_operator_physicalop::PhysPlanPartInfo>,
+    catalog: &SessionExtendedInfoSchema,
+    statement_context: Option<&StmtContext>,
+) -> tidb_planner_core_access::DynamicPartitionAccessObject {
+    let (Some(ctx), Some(part_info), Some(table_info)) = (statement_context, part_info, table)
+    else {
+        return base.clone();
+    };
+    if ctx.static_partition_prune() {
+        return base.clone();
+    }
+    let table_id = table_info.read().id;
+    let Some(kv_table) = catalog.kv_table_by_id(table_id) else {
+        return base.clone();
+    };
+    let (Some(partition), Some(pi)) = (
+        kv_table.partition(),
+        kv_table.read_meta().get_partition_info(),
+    ) else {
+        return base.clone();
+    };
+    let pi = pi.read();
+    let partition_names: Vec<String> = part_info
+        .partition_names
+        .iter()
+        .map(|name| name.original.to_string())
+        .collect();
+    let builder = tidb_expr::expr_util::builder::RealFunctionBuilder::new(ctx);
+    let prune_ctx = tidb_planner_core_rule::rule_partition_processor::prune::PruneContext {
+        builder: &builder,
+        eval: ctx,
+        range_max_size: ctx.range_max_size(),
+        range_fallback_handler: Some(ctx.range_fallback_handler()),
+        ranger_options: tidb_ranger::detacher::RangerOptions::default(),
+    };
+    match tidb_planner_core_rule::rule_partition_processor::prune::partition_pruning(
+        partition,
+        &pi,
+        &part_info.pruning_conds,
+        &partition_names,
+        &part_info.columns,
+        &prune_ctx,
+    ) {
+        Ok(indices) => {
+            let definitions = pi.definitions.snapshot();
+            let all_partitions = partition_names.is_empty() && indices.len() == definitions.len();
+            let partitions = if all_partitions {
+                Vec::new()
+            } else {
+                indices
+                    .into_iter()
+                    .filter_map(|index| {
+                        definitions
+                            .get(index)
+                            .map(|definition| definition.name.original().to_owned())
+                    })
+                    .collect()
+            };
+            tidb_planner_core_access::DynamicPartitionAccessObject {
+                database: base.database.clone(),
+                table: base.table.clone(),
+                all_partitions,
+                partitions,
+                error: String::new(),
+            }
+        }
+        Err(error) => tidb_planner_core_access::DynamicPartitionAccessObject {
+            database: base.database.clone(),
+            table: base.table.clone(),
+            all_partitions: false,
+            partitions: Vec::new(),
+            error: format!("partition pruning error:{error}"),
+        },
+    }
+}
+
+fn dynamic_partition_access(
+    plan: &PhysicalPlan,
+    reader_part_info: Option<&tidb_planner_core_operator_physicalop::PhysPlanPartInfo>,
+    catalog: &SessionExtendedInfoSchema,
+    statement_context: Option<&StmtContext>,
+) -> Option<AccessObject> {
     let access = match plan {
-        PhysicalPlan::TableScan(scan) => scan.dynamic_partition_access.clone(),
-        PhysicalPlan::IndexScan(scan) => scan.dynamic_partition_access.clone(),
+        PhysicalPlan::TableScan(scan) => scan.dynamic_partition_access.as_ref().map(|base| {
+            compute_dynamic_partition_access_object(
+                base,
+                scan.table.as_ref(),
+                reader_part_info.or(scan.plan_part_info.as_deref()),
+                catalog,
+                statement_context,
+            )
+        }),
+        PhysicalPlan::IndexScan(scan) => scan.dynamic_partition_access.as_ref().map(|base| {
+            compute_dynamic_partition_access_object(
+                base,
+                scan.table.as_ref(),
+                reader_part_info,
+                catalog,
+                statement_context,
+            )
+        }),
         _ => None,
     };
     access
@@ -1074,7 +1214,11 @@ fn dynamic_partition_access(plan: &PhysicalPlan) -> Option<AccessObject> {
                 tidb_planner_core_access::DynamicPartitionAccessObjects(vec![object]),
             )
         })
-        .or_else(|| plan.children().iter().find_map(dynamic_partition_access))
+        .or_else(|| {
+            plan.children().iter().find_map(|child| {
+                dynamic_partition_access(child, reader_part_info, catalog, statement_context)
+            })
+        })
 }
 
 /// Go `redact.WriteRedact`: `MARKER` wraps the value in `‹›`, `ON` prints
@@ -2183,7 +2327,12 @@ fn physical_explain_operator(
     // (Go `binaryOpTreeFromFlatOps`' second phase); the access object comes
     // from the full pass.
     if !brief_binary {
-        if let Some(access_object) = physical_access(plan, catalog, statement_context.hypo_indexes()) {
+        if let Some(access_object) = physical_access(
+            plan,
+            catalog,
+            Some(statement_context),
+            statement_context.hypo_indexes(),
+        ) {
             operator = operator.with_access_object(access_object);
         }
     }
@@ -3233,9 +3382,14 @@ fn physical_normalized_info(
     catalog: &SessionExtendedInfoSchema,
 ) -> String {
     let access = |plan: &PhysicalPlan| {
-        physical_access(plan, catalog, statement_context.hypo_indexes())
-            .map(|object| object.normalized_string())
-            .unwrap_or_default()
+        physical_access(
+            plan,
+            catalog,
+            Some(statement_context),
+            statement_context.hypo_indexes(),
+        )
+        .map(|object| object.normalized_string())
+        .unwrap_or_default()
     };
     // Go `Table/IndexScan.OperatorInfo(true)`'s range section: nothing for a
     // runtime-decided range, the normalized access conditions for a
@@ -3726,14 +3880,14 @@ mod tests {
             ];
             for reader in readers {
                 assert_eq!(
-                    physical_access(&reader, &catalog, None)
+                    physical_access(&reader, &catalog, None, None)
                         .unwrap()
                         .to_string(),
                     expected
                 );
             }
             for scan in [table, index] {
-                let Some(AccessObject::Scan(access)) = physical_access(&scan, &catalog, None)
+                let Some(AccessObject::Scan(access)) = physical_access(&scan, &catalog, None, None)
                 else {
                     panic!("scan has a scan access object");
                 };

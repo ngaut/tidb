@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use futures::prelude::*;
 use tokio::sync::{Mutex, Semaphore};
 use crate::go::GoSet;
-use tokio::time::sleep;
+use crate::go::transport::sleep;
 
 use crate::async_util::Cancellation;
 use crate::backoff::Backoff;
@@ -2610,6 +2610,48 @@ where
                 ))
                 .await;
             }
+            Err(e) if is_selector_exhausted_error(&e) => {
+                if let Some((config, reason)) = plan.largest_pending_backoff() {
+                    match backoff.backoff(config, reason).await {
+                        Ok(_) => {}
+                        Err(backoff_error) => {
+                            return ControlFlow::Break(SendReqOutcome::Done(Err(backoff_error)))
+                        }
+                    }
+                }
+                if !backoff.retries_terminal_region_errors() {
+                    return ControlFlow::Break(SendReqOutcome::Done(Err(e)));
+                }
+                // `ResolveLock::execute_inner_retry` re-routes on the cached
+                // region after resolving a lock; if the region left the cache
+                // or exhausted its replica selector meanwhile, it returns
+                // `Error::RegionError(EpochNotMatch)`. Mirror `routed`'s
+                // handling above by invalidating the stale entry and letting
+                // the owning multi-region caller back off `BoRegionMiss` and
+                // re-split against fresh regions.
+                pd_client
+                    .invalidate_region_cache(region_store.region_with_leader.ver_id())
+                    .await;
+                return ControlFlow::Break(SendReqOutcome::Resplit {
+                    region_miss: Some((
+                        BO_REGION_MISS,
+                        format!("inner attempt epoch not match: {e:?}"),
+                        e,
+                    )),
+                });
+            }
+            Err(e) if is_inner_retry_routing_error(&e) => {
+                return Box::pin(Self::handle_other_error(
+                    pd_client,
+                    plan,
+                    region_store.region_with_leader.ver_id(),
+                    None,
+                    None,
+                    backoff,
+                    e,
+                ))
+                .await;
+            }
             Err(e) => {
                 return ControlFlow::Break(SendReqOutcome::Done(Err(e)));
             }
@@ -3047,6 +3089,16 @@ fn source_batched_coprocessor_busy_is_terminal(
 
 fn is_selector_exhausted_error(error: &Error) -> bool {
     matches!(error, Error::RegionError(region_error) if region_error.epoch_not_match.is_some())
+}
+
+fn is_inner_retry_routing_error(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::LeaderNotFound { .. }
+            | Error::RegionNotFoundInResponse { .. }
+            | Error::RegionForKeyNotFound { .. }
+            | Error::RegionForRangeNotFound { .. }
+    )
 }
 
 fn is_request_cancelled_error(error: &Error, request_context_cancelled: bool) -> bool {
@@ -3740,7 +3792,7 @@ impl<P: Plan + StoreRequest, PdC: PdClient> Plan for BroadcastTiKvStores<P, PdC>
             join_set.spawn(crate::trace::inherit_trace_context(crate::async_util::inherit_background_rpc_context(
                 crate::trace::inherit_client_spans(Box::pin(async move {
                     let _permit = permits.acquire_owned().await;
-                    let result = match tokio::time::timeout(timeout, plan.execute()).await {
+                    let result = match crate::go::transport::timeout(timeout, plan.execute()).await {
                         Ok(result) => result,
                         Err(_) => Err(Error::GrpcAPI(tonic::Status::deadline_exceeded(
                             "context deadline exceeded",
@@ -8366,5 +8418,149 @@ mod test {
         );
         let control = plan.inner.request.context.as_ref().unwrap().resource_control_context.as_ref().unwrap();
         assert_eq!(control.override_priority, 7, "written into the request, as Go's interceptor does");
+    }
+
+    #[tokio::test]
+    async fn inner_epoch_not_match_error_triggers_resplit_when_backoff_retries_region_errors() {
+        #[derive(Clone)]
+        struct FirstAttemptEpochNotMatchPlan(Arc<AtomicUsize>);
+
+        #[async_trait]
+        impl Plan for FirstAttemptEpochNotMatchPlan {
+            type Result = BatchGetResponse;
+
+            async fn execute(&self) -> Result<Self::Result> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // Mirrors `ResolveLock::execute_inner_retry` returning
+                    // `selector_exhausted_error()` or `"region missing in cache"`
+                    // after resolving a lock on a split/stale region.
+                    return Err(Error::RegionError(Box::new(errorpb::Error {
+                        epoch_not_match: Some(errorpb::EpochNotMatch::default()),
+                        ..Default::default()
+                    })));
+                }
+                Ok(BatchGetResponse::default())
+            }
+        }
+
+        impl Shardable for FirstAttemptEpochNotMatchPlan {
+            type Shard = ();
+
+            fn shards<'a>(
+                &self,
+                _: &'a Arc<impl crate::pd::PdClient>,
+            ) -> BoxStream<'a, crate::Result<(Self::Shard, RegionWithLeader)>> {
+                Box::pin(stream::iter(vec![Ok(((), MockPdClient::region1()))]))
+            }
+
+            fn apply_shard(&mut self, _: Self::Shard) {}
+
+            fn apply_store(&mut self, _: &crate::store::RegionStore) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let pd = Arc::new(MockPdClient::default());
+        let plan = RetryableMultiRegion {
+            inner: FirstAttemptEpochNotMatchPlan(Arc::clone(&attempts)),
+            pd_client: Arc::clone(&pd),
+            backoff: Backoff::no_jitter_backoff(1, 1, 2),
+            preserve_region_results: false,
+            concurrency: MULTI_REGION_CONCURRENCY,
+            one_region: None,
+            snapshot_region_scope: None,
+            snapshot_async_batch_get: false,
+        };
+        let responses = plan.execute().await.expect("EpochNotMatch from inner retry must resplit");
+        assert_eq!(responses.len(), 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(
+            !pd.invalidated_regions().is_empty(),
+            "stale region must be invalidated before resplitting"
+        );
+
+        // One-region SenderBackoffer (`retries_terminal_region_errors() == false`)
+        // still returns the region error directly to its caller.
+        let one_region_attempts = Arc::new(AtomicUsize::new(0));
+        let owner = Arc::new(tokio::sync::Mutex::new(RetryBackoffer::new(
+            Cancellation::default(),
+            1000,
+        )));
+        let one_region_plan = RetryableMultiRegion {
+            inner: FirstAttemptEpochNotMatchPlan(Arc::clone(&one_region_attempts)),
+            pd_client: Arc::new(MockPdClient::default()),
+            backoff: SenderBackoffer::new(owner, Cancellation::default()),
+            preserve_region_results: false,
+            concurrency: MULTI_REGION_CONCURRENCY,
+            one_region: None,
+            snapshot_region_scope: None,
+            snapshot_async_batch_get: false,
+        };
+        let err = one_region_plan.execute().await.unwrap_err();
+        assert!(is_selector_exhausted_error(&err), "unexpected error: {err:?}");
+        assert_eq!(one_region_attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn inner_leader_not_found_error_invalidates_region_and_resplits() {
+        #[derive(Clone)]
+        struct FirstAttemptLeaderNotFoundPlan(Arc<AtomicUsize>);
+
+        #[async_trait]
+        impl Plan for FirstAttemptLeaderNotFoundPlan {
+            type Result = BatchGetResponse;
+
+            async fn execute(&self) -> Result<Self::Result> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // Mirrors `ResolveLock::execute_inner_retry` hitting a
+                    // leaderless cached region (`route_replica` -> `LeaderNotFound`).
+                    return Err(Error::LeaderNotFound {
+                        region: MockPdClient::region1().ver_id(),
+                    });
+                }
+                Ok(BatchGetResponse::default())
+            }
+        }
+
+        impl Shardable for FirstAttemptLeaderNotFoundPlan {
+            type Shard = ();
+
+            fn shards<'a>(
+                &self,
+                _: &'a Arc<impl crate::pd::PdClient>,
+            ) -> BoxStream<'a, crate::Result<(Self::Shard, RegionWithLeader)>> {
+                Box::pin(stream::iter(vec![Ok(((), MockPdClient::region1()))]))
+            }
+
+            fn apply_shard(&mut self, _: Self::Shard) {}
+
+            fn apply_store(&mut self, _: &crate::store::RegionStore) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let pd = Arc::new(MockPdClient::default());
+        let plan = RetryableMultiRegion {
+            inner: FirstAttemptLeaderNotFoundPlan(Arc::clone(&attempts)),
+            pd_client: Arc::clone(&pd),
+            backoff: Backoff::no_jitter_backoff(1, 1, 2),
+            preserve_region_results: false,
+            concurrency: MULTI_REGION_CONCURRENCY,
+            one_region: None,
+            snapshot_region_scope: None,
+            snapshot_async_batch_get: false,
+        };
+        let responses = plan
+            .execute()
+            .await
+            .expect("LeaderNotFound from inner retry must back off, invalidate cache, and resplit");
+        assert_eq!(responses.len(), 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(
+            !pd.invalidated_regions().is_empty(),
+            "stale leaderless region must be invalidated before resplitting"
+        );
     }
 }

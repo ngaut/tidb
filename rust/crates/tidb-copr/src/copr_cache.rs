@@ -413,6 +413,11 @@ impl CoprCache {
     /// queued (or resident replacement), not a guarantee of policy admission.
     pub fn set(&self, key: Vec<u8>, mut value: CoprCacheValue) -> bool {
         value.key.clone_from(&key);
+        if !value.data.is_empty() {
+            // Detach from any larger shared gRPC/batch `Bytes` backing buffer so
+            // resident memory stays bounded by the cost charged to Ristretto.
+            value.data = prost::bytes::Bytes::copy_from_slice(&value.data);
+        }
         let cost = value.len() as i64;
         self.cache.set(key.as_slice(), Arc::new(value), cost)
     }
@@ -508,5 +513,53 @@ impl CoprCache {
         } else {
             Ok(CoprCacheResponseOutcome::Miss)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copr_cache_detaches_cached_data_from_larger_backing_buffer() {
+        let cache = CoprCache::from_config(&CoprCacheConfig {
+            capacity_mb: 16.0,
+            admission_max_ranges: 1000,
+            admission_max_result_mb: 10.0,
+            admission_min_process_ms: 0,
+        })
+        .unwrap()
+        .unwrap();
+
+        let big = prost::bytes::Bytes::from(vec![b'a'; 1024 * 1024]);
+        let sub = big.slice(0..32);
+        let sub_ptr = sub.as_ptr();
+        assert!(
+            !sub.is_unique(),
+            "subslice shares backing buffer with the 1 MiB allocation"
+        );
+
+        let key = b"small-key".to_vec();
+        assert!(cache.set(
+            key.clone(),
+            CoprCacheValue {
+                data: sub,
+                timestamp: 10,
+                region_id: 1,
+                region_data_version: 2,
+                ..CoprCacheValue::default()
+            }
+        ));
+        cache.wait();
+        drop(big);
+
+        let stored = cache.get(&key).expect("entry must be cached");
+        assert_eq!(stored.data.as_ref(), &[b'a'; 32]);
+        assert_ne!(
+            stored.data.as_ptr(),
+            sub_ptr,
+            "CoprCache must detach cached Bytes from a larger shared backing buffer"
+        );
+        cache.close();
     }
 }

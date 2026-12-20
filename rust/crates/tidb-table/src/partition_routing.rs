@@ -460,11 +460,35 @@ fn partition_column_tuple<S: crate::generated_column::GeneratedColumnSlot>(
             RoutingError::Conversion(format!("partition column '{name}' no longer exists"))
         })?;
         let zone = ctx.time_zone();
-        let converted = row
-            .get(offset)
-            .unwrap_or(&Datum::Null)
+        let raw = row.get(offset).unwrap_or(&Datum::Null);
+        // Match Go `locateRangeColumnPartition` (compares datums directly
+        // without truncating string probe keys) and `buildIndexLookUpJoin`
+        // (widens string lookup keys to `UNSPECIFIED_LENGTH`, issue #21232):
+        // avoid truncating string values to the column's declared `flen`,
+        // which would raise `ERR_DATA_TOO_LONG` when routing wider IndexJoin
+        // probe keys. Fixed-width `BINARY(N)` still pads inputs shorter than
+        // `flen`.
+        let widened;
+        let target = if field_type.eval_type() == tidb_datatype::EvalType::String
+            && !(field_type.code() == tidb_datatype::FieldTypeCode::String
+                && field_type.charset() == tidb_charset::Charset::Binary
+                && field_type.flen() > 0
+                && match raw {
+                    Datum::Bytes(b) => b.len() < field_type.flen() as usize,
+                    Datum::String(s) => s.bytes().len() < field_type.flen() as usize,
+                    _ => false,
+                })
+        {
+            let mut ft = field_type.clone();
+            ft.set_flen(tidb_datatype::UNSPECIFIED_LENGTH);
+            widened = ft;
+            &widened
+        } else {
+            field_type
+        };
+        let converted = raw
             .convert_to_in_context(
-                field_type,
+                target,
                 &tidb_datatype::ConversionContext::new(
                     tidb_datatype::ConversionFlags::default(),
                     tidb_datatype::ConversionLocation::from_time_zone(&zone),
@@ -939,6 +963,46 @@ mod tests {
                 &tidb_exprctx::NoColumns,
             ),
             Err(RoutingError::Conversion(_))
+        ));
+    }
+
+    /// Regression test: IndexJoin widens string lookup probe keys to
+    /// `UNSPECIFIED_LENGTH` (Go issue #21232). Routing a wider string probe
+    /// against a `VARCHAR(N)` / `CHAR(N)` COLUMNS-partitioned table must
+    /// compare the full string against the bounds without failing with
+    /// `ERR_DATA_TOO_LONG` ("partition column '...' does not convert exactly").
+    #[test]
+    fn a_wider_string_probe_key_routes_without_truncation_error() {
+        let mut varchar5 = FieldType::new(tidb_datatype::FieldTypeCode::VarString);
+        varchar5.set_flen(5);
+        let columns = [Slot("col_78", varchar5.clone())];
+        let names = ["col_78".to_owned()];
+        let bounds = vec![
+            vec![RangeColumnBound::Value(Datum::new_string_datum("m"))],
+            vec![RangeColumnBound::Value(Datum::new_string_datum("z"))],
+        ];
+        // A 12-char probe key longer than VARCHAR(5) must route cleanly:
+        // "abcdef123456" < "m" -> partition 0; "zzzzzz" >= "z" -> NoPartitionForValue.
+        let p0 = range_columns_partition_index(
+            &[Datum::new_string_datum("abcdef123456")],
+            &columns,
+            &names,
+            std::slice::from_ref(&varchar5),
+            &bounds,
+            &tidb_exprctx::NoColumns,
+        )
+        .expect("wider string probe must not fail with conversion error");
+        assert_eq!(p0, 0);
+        assert!(matches!(
+            range_columns_partition_index(
+                &[Datum::new_string_datum("zzzzzz")],
+                &columns,
+                &names,
+                std::slice::from_ref(&varchar5),
+                &bounds,
+                &tidb_exprctx::NoColumns,
+            ),
+            Err(RoutingError::NoPartitionForValue(_))
         ));
     }
 

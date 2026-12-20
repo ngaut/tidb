@@ -1,0 +1,583 @@
+diff --git a/src/go/grpc_stream.rs b/src/go/grpc_stream.rs
+index 5c50299..b4ef0f8 100644
+--- a/src/go/grpc_stream.rs
++++ b/src/go/grpc_stream.rs
+@@ -31,15 +31,18 @@ pub type RawOpen = BoxFuture<'static, Result<RawStream, Status>>;
+ /// big-endian).
+ const PREFIX_LEN: usize = 5;
+ 
++/// Drop a drained stream read buffer once it grew past this size so a single
++/// multi-megabyte response does not stay pinned on a long-lived stream.
++const MAX_RETAINED_BUF_CAPACITY: usize = 64 * 1024;
++
+ /// The client's half that writes messages (grpc-go `clientStream.SendMsg`).
+ pub(crate) struct GrpcWriter {
+     send: h2::SendStream<Bytes>,
+-    buf: BytesMut,
+ }
+ 
+ impl GrpcWriter {
+     pub(crate) fn new(send: h2::SendStream<Bytes>) -> Self {
+-        Self { send, buf: BytesMut::new() }
++        Self { send }
+     }
+ 
+     /// Encodes `message` with its gRPC prefix and hands it to the stream once
+@@ -50,13 +53,13 @@ impl GrpcWriter {
+         let len = message.encoded_len();
+         let prefix_len = u32::try_from(len)
+             .map_err(|_| Status::resource_exhausted(format!("message of {len} bytes exceeds the gRPC limit")))?;
+-        self.buf.reserve(PREFIX_LEN + len);
+-        self.buf.put_u8(0);
+-        self.buf.put_u32(prefix_len);
++        let mut buf = BytesMut::with_capacity(PREFIX_LEN + len);
++        buf.put_u8(0);
++        buf.put_u32(prefix_len);
+         message
+-            .encode(&mut self.buf)
++            .encode(&mut buf)
+             .map_err(|error| Status::internal(error.to_string()))?;
+-        let frame = self.buf.split().freeze();
++        let frame = buf.freeze();
+         if self.send.capacity() == 0 {
+             self.send.reserve_capacity(frame.len());
+             while self.send.capacity() == 0 {
+@@ -126,26 +129,36 @@ fn decode_buffered<M: prost::Message + Default>(
+     if buf.len() < PREFIX_LEN + len {
+         return None;
+     }
+-    buf.advance(PREFIX_LEN);
+-    let message = buf.split_to(len).freeze();
+-    if compressed == 0 {
+-        return Some(M::decode(message).map_err(|error| Status::internal(error.to_string())));
+-    }
+-    if !gzip {
+-        return Some(Err(Status::internal("a compressed message on a stream without grpc-encoding")));
+-    }
+-    let mut plain = Vec::new();
+-    let read = std::io::Read::read_to_end(
+-        &mut std::io::Read::take(flate2::read::GzDecoder::new(&message[..]), (max_message_size as u64).saturating_add(1)),
+-        &mut plain,
+-    );
+-    match read {
+-        Err(error) => Some(Err(Status::internal(format!("gzip decompression failed: {error}")))),
+-        Ok(len) if len > max_message_size => Some(Err(Status::out_of_range(format!(
+-            "decompressed message length too large: the limit is {max_message_size} bytes"
+-        )))),
+-        Ok(_) => Some(M::decode(&plain[..]).map_err(|error| Status::internal(error.to_string()))),
++    // Decode from a borrowed slice instead of `buf.split_to(len).freeze()` so
++    // `prost::bytes::Bytes` fields own exact-sized allocations rather than
++    // pinning this long-lived stream's `BytesMut` slab and ratcheting its
++    // capacity across refills.
++    let result = {
++        let payload = &buf[PREFIX_LEN..PREFIX_LEN + len];
++        if compressed == 0 {
++            M::decode(payload).map_err(|error| Status::internal(error.to_string()))
++        } else if !gzip {
++            Err(Status::internal("a compressed message on a stream without grpc-encoding"))
++        } else {
++            let mut plain = Vec::new();
++            let read = std::io::Read::read_to_end(
++                &mut std::io::Read::take(flate2::read::GzDecoder::new(payload), (max_message_size as u64).saturating_add(1)),
++                &mut plain,
++            );
++            match read {
++                Err(error) => Err(Status::internal(format!("gzip decompression failed: {error}"))),
++                Ok(plain_len) if plain_len > max_message_size => Err(Status::out_of_range(format!(
++                    "decompressed message length too large: the limit is {max_message_size} bytes"
++                ))),
++                Ok(_) => M::decode(&plain[..]).map_err(|error| Status::internal(error.to_string())),
++            }
++        }
++    };
++    buf.advance(PREFIX_LEN + len);
++    if buf.is_empty() && buf.capacity() > MAX_RETAINED_BUF_CAPACITY {
++        *buf = BytesMut::new();
+     }
++    Some(result)
+ }
+ 
+ impl<M: prost::Message + Default> Stream for GrpcReader<M> {
+@@ -293,4 +306,54 @@ mod tests {
+         buf[0] = 1;
+         assert_eq!(decode_buffered::<Get>(&mut buf, usize::MAX, false).unwrap().unwrap_err().code(), tonic::Code::Internal);
+     }
++
++    /// Retaining a small decoded `Bytes` field from a stream that also carries
++    /// large messages must neither pin the stream buffer's slab nor ratchet
++    /// `buf`'s capacity across repeated refills.
++    #[test]
++    fn decode_buffered_does_not_pin_shared_slab_or_ratchet_capacity() {
++        use prost::Message as _;
++        let mut buf = BytesMut::new();
++        let mut retained: Vec<Bytes> = Vec::new();
++        let large_payload = vec![b'x'; 512 * 1024];
++        let small_payload = vec![b'y'; 64];
++        let large = crate::proto::coprocessor::Response {
++            data: Bytes::from(large_payload),
++            ..Default::default()
++        };
++        let small = crate::proto::coprocessor::Response {
++            data: Bytes::from(small_payload),
++            ..Default::default()
++        };
++        let large_wire = frame(&large.encode_to_vec());
++        let small_wire = frame(&small.encode_to_vec());
++
++        for _ in 0..16 {
++            buf.extend_from_slice(&large_wire);
++            let decoded_large =
++                decode_buffered::<crate::proto::coprocessor::Response>(&mut buf, usize::MAX, false)
++                    .unwrap()
++                    .unwrap();
++            assert_eq!(decoded_large.data.len(), 512 * 1024);
++            drop(decoded_large);
++
++            buf.extend_from_slice(&small_wire);
++            let decoded_small =
++                decode_buffered::<crate::proto::coprocessor::Response>(&mut buf, usize::MAX, false)
++                    .unwrap()
++                    .unwrap();
++            assert_eq!(decoded_small.data.len(), 64);
++            assert!(
++                decoded_small.data.is_unique(),
++                "decoded Bytes field must not share the long-lived GrpcReader slab"
++            );
++            retained.push(decoded_small.data);
++            assert!(
++                buf.capacity() <= 64 * 1024,
++                "drained GrpcReader buffer retained oversized capacity: {}",
++                buf.capacity()
++            );
++        }
++        assert_eq!(retained.len(), 16);
++    }
+ }
+diff --git a/src/pd/backoff.rs b/src/pd/backoff.rs
+index 346c5c2..1f268f8 100644
+--- a/src/pd/backoff.rs
++++ b/src/pd/backoff.rs
+@@ -108,10 +108,6 @@ impl Backoffer {
+         let reset = ResetOnDrop(self);
+         let bo = &mut *reset.0;
+         tokio::pin!(context_done);
+-        // Go creates no timer on immediate success or a non-retryable error.
+-        // Pin its optional storage once, then reuse it after the first failure.
+-        let timer = None::<tokio::time::Sleep>;
+-        tokio::pin!(timer);
+         loop {
+             let result = f().await;
+             bo.attempt = bo.attempt.wrapping_add(1);
+@@ -142,15 +138,14 @@ impl Backoffer {
+                 }
+             }
+             // Go Timer treats non-positive durations as immediately ready.
++            // Sleep through `go::transport::sleep_until` so PD HTTP / Router /
++            // TSO retries work on reactor-free `goroutine-worker` threads as
++            // well as standalone Tokio runtimes (including paused-time tests).
+             let deadline = Instant::now() + Duration::from_nanos(interval.max(0) as u64);
+-            if let Some(timer) = timer.as_mut().as_pin_mut() {
+-                timer.reset(deadline);
+-            } else {
+-                timer.set(Some(tokio::time::sleep_until(deadline)));
+-            }
++            let mut timer = crate::go::transport::sleep_until(deadline);
+             tokio::select! {
+                 error = &mut context_done => return Err(error),
+-                _ = timer.as_mut().as_pin_mut().expect("retry timer initialized") => {
++                _ = &mut timer => {
+                     let _ = fail::eval("backOffExecute", |_| {
+                         BACKOFF_EXECUTED.store(true, Ordering::SeqCst);
+                     });
+@@ -258,8 +253,8 @@ where
+     assert!(interval > 0, "non-positive interval for ticker");
+     let interval = Duration::from_nanos(interval as u64);
+     let mut next_tick = Instant::now() + interval;
+-    let ticker = tokio::time::sleep_until(next_tick);
+-    tokio::pin!(ticker, context_done);
++    let mut ticker = crate::go::transport::sleep_until(next_tick);
++    tokio::pin!(context_done);
+     let mut last_error = None;
+     for _ in 0..max_times {
+         let error = match f().await {
+@@ -272,11 +267,11 @@ where
+         }
+         // Go's ticker advances to the next original-phase deadline, dropping
+         // missed ticks. Tokio Interval permits catch-up bursts below 5ms even
+-        // in Skip mode, so use Go's scheduling formula with one reusable timer.
++        // in Skip mode, so use Go's scheduling formula.
+         let now = Instant::now();
+         let overdue = now.saturating_duration_since(next_tick);
+         next_tick = now + interval - duration_remainder(overdue, interval);
+-        ticker.as_mut().reset(next_tick);
++        ticker = crate::go::transport::sleep_until(next_tick);
+         last_error = Some(error);
+     }
+     last_error.map_or(Ok(()), Err)
+diff --git a/src/request/plan.rs b/src/request/plan.rs
+index 6803693..86d1197 100644
+--- a/src/request/plan.rs
++++ b/src/request/plan.rs
+@@ -13,7 +13,7 @@ use async_trait::async_trait;
+ use futures::prelude::*;
+ use tokio::sync::{Mutex, Semaphore};
+ use crate::go::GoSet;
+-use tokio::time::sleep;
++use crate::go::transport::sleep;
+ 
+ use crate::async_util::Cancellation;
+ use crate::backoff::Backoff;
+@@ -2610,6 +2610,48 @@ where
+                 ))
+                 .await;
+             }
++            Err(e) if is_selector_exhausted_error(&e) => {
++                if let Some((config, reason)) = plan.largest_pending_backoff() {
++                    match backoff.backoff(config, reason).await {
++                        Ok(_) => {}
++                        Err(backoff_error) => {
++                            return ControlFlow::Break(SendReqOutcome::Done(Err(backoff_error)))
++                        }
++                    }
++                }
++                if !backoff.retries_terminal_region_errors() {
++                    return ControlFlow::Break(SendReqOutcome::Done(Err(e)));
++                }
++                // `ResolveLock::execute_inner_retry` re-routes on the cached
++                // region after resolving a lock; if the region left the cache
++                // or exhausted its replica selector meanwhile, it returns
++                // `Error::RegionError(EpochNotMatch)`. Mirror `routed`'s
++                // handling above by invalidating the stale entry and letting
++                // the owning multi-region caller back off `BoRegionMiss` and
++                // re-split against fresh regions.
++                pd_client
++                    .invalidate_region_cache(region_store.region_with_leader.ver_id())
++                    .await;
++                return ControlFlow::Break(SendReqOutcome::Resplit {
++                    region_miss: Some((
++                        BO_REGION_MISS,
++                        format!("inner attempt epoch not match: {e:?}"),
++                        e,
++                    )),
++                });
++            }
++            Err(e) if is_inner_retry_routing_error(&e) => {
++                return Box::pin(Self::handle_other_error(
++                    pd_client,
++                    plan,
++                    region_store.region_with_leader.ver_id(),
++                    None,
++                    None,
++                    backoff,
++                    e,
++                ))
++                .await;
++            }
+             Err(e) => {
+                 return ControlFlow::Break(SendReqOutcome::Done(Err(e)));
+             }
+@@ -3049,6 +3091,16 @@ fn is_selector_exhausted_error(error: &Error) -> bool {
+     matches!(error, Error::RegionError(region_error) if region_error.epoch_not_match.is_some())
+ }
+ 
++fn is_inner_retry_routing_error(error: &Error) -> bool {
++    matches!(
++        error,
++        Error::LeaderNotFound { .. }
++            | Error::RegionNotFoundInResponse { .. }
++            | Error::RegionForKeyNotFound { .. }
++            | Error::RegionForRangeNotFound { .. }
++    )
++}
++
+ fn is_request_cancelled_error(error: &Error, request_context_cancelled: bool) -> bool {
+     match error {
+         Error::GrpcAPI(status) => {
+@@ -3740,7 +3792,7 @@ impl<P: Plan + StoreRequest, PdC: PdClient> Plan for BroadcastTiKvStores<P, PdC>
+             join_set.spawn(crate::trace::inherit_trace_context(crate::async_util::inherit_background_rpc_context(
+                 crate::trace::inherit_client_spans(Box::pin(async move {
+                     let _permit = permits.acquire_owned().await;
+-                    let result = match tokio::time::timeout(timeout, plan.execute()).await {
++                    let result = match crate::go::transport::timeout(timeout, plan.execute()).await {
+                         Ok(result) => result,
+                         Err(_) => Err(Error::GrpcAPI(tonic::Status::deadline_exceeded(
+                             "context deadline exceeded",
+@@ -8367,4 +8419,148 @@ mod test {
+         let control = plan.inner.request.context.as_ref().unwrap().resource_control_context.as_ref().unwrap();
+         assert_eq!(control.override_priority, 7, "written into the request, as Go's interceptor does");
+     }
++
++    #[tokio::test]
++    async fn inner_epoch_not_match_error_triggers_resplit_when_backoff_retries_region_errors() {
++        #[derive(Clone)]
++        struct FirstAttemptEpochNotMatchPlan(Arc<AtomicUsize>);
++
++        #[async_trait]
++        impl Plan for FirstAttemptEpochNotMatchPlan {
++            type Result = BatchGetResponse;
++
++            async fn execute(&self) -> Result<Self::Result> {
++                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
++                    // Mirrors `ResolveLock::execute_inner_retry` returning
++                    // `selector_exhausted_error()` or `"region missing in cache"`
++                    // after resolving a lock on a split/stale region.
++                    return Err(Error::RegionError(Box::new(errorpb::Error {
++                        epoch_not_match: Some(errorpb::EpochNotMatch::default()),
++                        ..Default::default()
++                    })));
++                }
++                Ok(BatchGetResponse::default())
++            }
++        }
++
++        impl Shardable for FirstAttemptEpochNotMatchPlan {
++            type Shard = ();
++
++            fn shards<'a>(
++                &self,
++                _: &'a Arc<impl crate::pd::PdClient>,
++            ) -> BoxStream<'a, crate::Result<(Self::Shard, RegionWithLeader)>> {
++                Box::pin(stream::iter(vec![Ok(((), MockPdClient::region1()))]))
++            }
++
++            fn apply_shard(&mut self, _: Self::Shard) {}
++
++            fn apply_store(&mut self, _: &crate::store::RegionStore) -> Result<()> {
++                Ok(())
++            }
++        }
++
++        let attempts = Arc::new(AtomicUsize::new(0));
++        let pd = Arc::new(MockPdClient::default());
++        let plan = RetryableMultiRegion {
++            inner: FirstAttemptEpochNotMatchPlan(Arc::clone(&attempts)),
++            pd_client: Arc::clone(&pd),
++            backoff: Backoff::no_jitter_backoff(1, 1, 2),
++            preserve_region_results: false,
++            concurrency: MULTI_REGION_CONCURRENCY,
++            one_region: None,
++            snapshot_region_scope: None,
++            snapshot_async_batch_get: false,
++        };
++        let responses = plan.execute().await.expect("EpochNotMatch from inner retry must resplit");
++        assert_eq!(responses.len(), 1);
++        assert_eq!(attempts.load(Ordering::SeqCst), 2);
++        assert!(
++            !pd.invalidated_regions().is_empty(),
++            "stale region must be invalidated before resplitting"
++        );
++
++        // One-region SenderBackoffer (`retries_terminal_region_errors() == false`)
++        // still returns the region error directly to its caller.
++        let one_region_attempts = Arc::new(AtomicUsize::new(0));
++        let owner = Arc::new(tokio::sync::Mutex::new(RetryBackoffer::new(
++            Cancellation::default(),
++            1000,
++        )));
++        let one_region_plan = RetryableMultiRegion {
++            inner: FirstAttemptEpochNotMatchPlan(Arc::clone(&one_region_attempts)),
++            pd_client: Arc::new(MockPdClient::default()),
++            backoff: SenderBackoffer::new(owner, Cancellation::default()),
++            preserve_region_results: false,
++            concurrency: MULTI_REGION_CONCURRENCY,
++            one_region: None,
++            snapshot_region_scope: None,
++            snapshot_async_batch_get: false,
++        };
++        let err = one_region_plan.execute().await.unwrap_err();
++        assert!(is_selector_exhausted_error(&err), "unexpected error: {err:?}");
++        assert_eq!(one_region_attempts.load(Ordering::SeqCst), 1);
++    }
++
++    #[tokio::test]
++    async fn inner_leader_not_found_error_invalidates_region_and_resplits() {
++        #[derive(Clone)]
++        struct FirstAttemptLeaderNotFoundPlan(Arc<AtomicUsize>);
++
++        #[async_trait]
++        impl Plan for FirstAttemptLeaderNotFoundPlan {
++            type Result = BatchGetResponse;
++
++            async fn execute(&self) -> Result<Self::Result> {
++                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
++                    // Mirrors `ResolveLock::execute_inner_retry` hitting a
++                    // leaderless cached region (`route_replica` -> `LeaderNotFound`).
++                    return Err(Error::LeaderNotFound {
++                        region: MockPdClient::region1().ver_id(),
++                    });
++                }
++                Ok(BatchGetResponse::default())
++            }
++        }
++
++        impl Shardable for FirstAttemptLeaderNotFoundPlan {
++            type Shard = ();
++
++            fn shards<'a>(
++                &self,
++                _: &'a Arc<impl crate::pd::PdClient>,
++            ) -> BoxStream<'a, crate::Result<(Self::Shard, RegionWithLeader)>> {
++                Box::pin(stream::iter(vec![Ok(((), MockPdClient::region1()))]))
++            }
++
++            fn apply_shard(&mut self, _: Self::Shard) {}
++
++            fn apply_store(&mut self, _: &crate::store::RegionStore) -> Result<()> {
++                Ok(())
++            }
++        }
++
++        let attempts = Arc::new(AtomicUsize::new(0));
++        let pd = Arc::new(MockPdClient::default());
++        let plan = RetryableMultiRegion {
++            inner: FirstAttemptLeaderNotFoundPlan(Arc::clone(&attempts)),
++            pd_client: Arc::clone(&pd),
++            backoff: Backoff::no_jitter_backoff(1, 1, 2),
++            preserve_region_results: false,
++            concurrency: MULTI_REGION_CONCURRENCY,
++            one_region: None,
++            snapshot_region_scope: None,
++            snapshot_async_batch_get: false,
++        };
++        let responses = plan
++            .execute()
++            .await
++            .expect("LeaderNotFound from inner retry must back off, invalidate cache, and resplit");
++        assert_eq!(responses.len(), 1);
++        assert_eq!(attempts.load(Ordering::SeqCst), 2);
++        assert!(
++            !pd.invalidated_regions().is_empty(),
++            "stale leaderless region must be invalidated before resplitting"
++        );
++    }
+ }
+diff --git a/src/retry.rs b/src/retry.rs
+index 4223801..45d4207 100644
+--- a/src/retry.rs
++++ b/src/retry.rs
+@@ -639,7 +639,7 @@ impl RetryBackoffer {
+             true
+         } else {
+             tokio::select! {
+-                _ = tokio::time::sleep(wait.duration()) => true,
++                _ = crate::go::transport::sleep(wait.duration()) => true,
+                 _ = self.cancellation.cancelled() => false,
+             }
+         };
+diff --git a/src/store/batch.rs b/src/store/batch.rs
+index d33db13..36df91c 100644
+--- a/src/store/batch.rs
++++ b/src/store/batch.rs
+@@ -2226,6 +2226,7 @@ impl BatchCommandsStream {
+                     queue_capacity,
+                 );
+                 state.lock().await.outbound = Some(outbound);
++                outbound_ready.store(true, Ordering::Release);
+                 ready.notify_waiters();
+                 progress.reset();
+                 observe_batch_client_unavailable(unavailable_started.elapsed());
+diff --git a/src/tikv.rs b/src/tikv.rs
+index 22b99a6..47139c2 100644
+--- a/src/tikv.rs
++++ b/src/tikv.rs
+@@ -1872,7 +1872,7 @@ impl<PdC: PdClient> KvStore<PdC> {
+                 ))
+                 .into());
+             }
+-            tokio::time::sleep(delay).await;
++            crate::go::transport::sleep(delay).await;
+         }
+     }
+ 
+diff --git a/src/transaction/client.rs b/src/transaction/client.rs
+index f224e3f..129fea2 100644
+--- a/src/transaction/client.rs
++++ b/src/transaction/client.rs
+@@ -703,7 +703,7 @@ impl<PdC: PdClient> Client<PdC> {
+             match backoff.next_delay_duration() {
+                 None => return Ok(live_locks),
+                 Some(delay_duration) => {
+-                    tokio::time::sleep(delay_duration).await;
++                    crate::go::transport::sleep(delay_duration).await;
+                 }
+             }
+         }
+diff --git a/src/transaction/gc.rs b/src/transaction/gc.rs
+index ff3cdb5..502f50f 100644
+--- a/src/transaction/gc.rs
++++ b/src/transaction/gc.rs
+@@ -127,7 +127,7 @@ impl<PdC: PdClient> BaseRegionLockResolver<PdC> {
+ async fn backoff_or(backoff: &mut Backoff, error: Error) -> Result<()> {
+     match backoff.next_delay_duration() {
+         Some(delay) => {
+-            tokio::time::sleep(delay).await;
++            crate::go::transport::sleep(delay).await;
+             Ok(())
+         }
+         None => Err(error),
+diff --git a/src/transaction/transaction.rs b/src/transaction/transaction.rs
+index 010cb0e..aa5dc0d 100644
+--- a/src/transaction/transaction.rs
++++ b/src/transaction/transaction.rs
+@@ -1002,7 +1002,7 @@ impl TxnFileRetryBackoff {
+                 let delay = backoff.next_delay_duration().ok_or_else(|| {
+                     Error::StringError("txn file: region retry exhausted".to_owned())
+                 })?;
+-                tokio::time::sleep(delay).await;
++                crate::go::transport::sleep(delay).await;
+                 Ok(())
+             }
+         }
+@@ -1021,7 +1021,7 @@ impl TxnFileRetryBackoff {
+                 let delay = backoff.next_delay_duration().ok_or_else(|| {
+                     Error::StringError("txn file: region retry exhausted".to_owned())
+                 })?;
+-                tokio::time::sleep(delay).await;
++                crate::go::transport::sleep(delay).await;
+                 Ok(())
+             }
+         }
+@@ -1040,7 +1040,7 @@ impl TxnFileRetryBackoff {
+                 let delay = backoff.next_delay_duration().ok_or_else(|| {
+                     Error::StringError("txn file: RPC retry exhausted".to_owned())
+                 })?;
+-                tokio::time::sleep(delay).await;
++                crate::go::transport::sleep(delay).await;
+                 Ok(())
+             }
+         }
+@@ -1056,7 +1056,7 @@ impl TxnFileRetryBackoff {
+                 .await
+                 .map_err(Error::from),
+             Self::Legacy(_) => {
+-                tokio::time::sleep(Duration::from_millis(max_sleep_ms)).await;
++                crate::go::transport::sleep(Duration::from_millis(max_sleep_ms)).await;
+                 Ok(())
+             }
+         }
+diff --git a/src/txnkv/txnlock/lock_resolver.rs b/src/txnkv/txnlock/lock_resolver.rs
+index e1d5ac0..2850f8c 100644
+--- a/src/txnkv/txnlock/lock_resolver.rs
++++ b/src/txnkv/txnlock/lock_resolver.rs
+@@ -17,7 +17,7 @@ use std::time::Duration;
+ use fail::fail_point;
+ use tokio::sync::{oneshot, Mutex, Notify, RwLock, Semaphore};
+ use tokio::task::JoinHandle;
+-use tokio::time::sleep;
++use crate::go::transport::sleep;
+ 
+ use crate::async_util::Cancellation;
+ use crate::backoff::Backoff;
+diff --git a/src/util/failpoint.rs b/src/util/failpoint.rs
+index 6be90d5..a07a9f8 100644
+--- a/src/util/failpoint.rs
++++ b/src/util/failpoint.rs
+@@ -43,7 +43,7 @@ pub async fn eval_failpoint_async<R>(
+     }
+     let name = format!("{FAILPOINT_PREFIX}{name}");
+     while fail::list().iter().any(|(point, actions)| *point == name && actions == "pause") {
+-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
++        crate::go::transport::sleep(std::time::Duration::from_millis(1)).await;
+     }
+     Ok(fail::eval(&name, action))
+ }

@@ -1390,7 +1390,7 @@ fn shared_planner_conversions_follow_the_v2_table_cache() {
     assert!(find(&schema).is_err(), "and its load error is the statement's");
 
     let view = schema.planner_schema_view();
-    view.lazy.as_ref().unwrap().converted.store(crate::planner_view::SHARED_LAZY_TABLES, Ordering::Relaxed);
+    view.lazy.as_ref().unwrap().set_converted_for_test(crate::planner_view::SHARED_LAZY_TABLES);
     assert!(!Arc::ptr_eq(&view, &schema.planner_schema_view()), "a full layer is replaced");
 }
 
@@ -1895,4 +1895,64 @@ fn a_borrowed_name_lookup_answers_like_the_owned_key() {
     }
     assert_eq!(index.get_by_name("db", "t", 4), Some(30));
     assert_eq!(index.get_by_name("db", "t", 5), None);
+}
+
+/// Regression test: `set_schema_ts` (Go `CloneAndUpdateTS`) must invalidate
+/// memoized V2 views (`planner_view`, `latest_index_schema`) that embed a
+/// cloned `InfoSchemaV2`; otherwise periodic `refresh_snapshot_ts` leaves
+/// `planner_schema_view()` and `latest_index_schema()` calling `keep_alive()`
+/// with the stale DDL-time timestamp and pinning cluster GC `minstartts`.
+#[test]
+fn set_schema_ts_refreshes_memoized_v2_planner_and_index_views() {
+    let store = Arc::new(Store::default());
+    let tbl = table(10, "test");
+    tbl.info.write().state = tidb_model::SchemaState::PUBLIC;
+    store.tables.lock().unwrap().insert((1, 10), tbl);
+    let mut db = database(1, "testDB");
+    db.table_name2id = Some(GoShared::new(BTreeMap::from([("test".to_owned(), 10)])));
+    let mut schema = crate::SessionExtendedInfoSchema::init_with_db_infos(
+        vec![GoShared::new(db)],
+        vec![],
+        vec![],
+        2,
+    );
+    let data = Arc::new(Data::new());
+    schema.set_schema_ts(42);
+    schema.init_with_db_infos_v2(Arc::clone(&data), store, 1 << 20);
+
+    // Warm both memoized V2 views on the initial image (as queries do right
+    // after a DDL publishes a new schema version).
+    let old_planner = schema.planner_catalog("testDB", None);
+    assert!(crate::table_source::TableSource::find_table(&old_planner, "testDB", "test").is_some());
+    let old_index = schema.latest_index_schema();
+    assert!(old_index.indexes_for_table(10).is_some());
+
+    // Simulate periodic `InfoCache::refresh_snapshot_ts(200)`.
+    let mut refreshed = schema.clone();
+    refreshed.set_schema_ts(200);
+    assert!(
+        refreshed
+            .planner_schema_view()
+            .shares_image_with(&schema.planner_schema_view()),
+        "set_schema_ts must preserve the memoized PlannerSchemaImage across TS refreshes"
+    );
+
+    // Next GC reporting window resets `recent_min_ts` to `now = 500`.
+    data.recent_min_ts.store(500, Ordering::Release);
+    let new_planner = refreshed.planner_catalog("testDB", None);
+    assert!(crate::table_source::TableSource::find_table(&new_planner, "testDB", "test").is_some());
+    assert_eq!(
+        data.recent_min_ts.load(Ordering::Acquire),
+        200,
+        "planner_schema_view must report the refreshed V2 timestamp, not stale 42",
+    );
+
+    data.recent_min_ts.store(500, Ordering::Release);
+    let new_index = refreshed.latest_index_schema();
+    assert!(new_index.indexes_for_table(10).is_some());
+    assert_eq!(
+        data.recent_min_ts.load(Ordering::Acquire),
+        200,
+        "latest_index_schema must report the refreshed V2 timestamp, not stale 42",
+    );
 }

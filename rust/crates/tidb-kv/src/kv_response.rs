@@ -179,11 +179,59 @@ pub struct CopInfo {
 
 /// Go `copIterator.storeBatchedNum` and `storeBatchedFallbackNum`: the
 /// iterator's counts, which each of its workers adds to and its result reads
-/// at close (`GetStoreBatchInfo`).
-#[derive(Debug, Default)]
+/// at close (`GetStoreBatchInfo`), plus Go `copIteratorRuntimeStats` entries
+/// retained without an emitted subset (`CollectUnconsumedCopRuntimeStats`).
+#[derive(Default)]
 pub struct StoreBatchCounts {
     /// Go `storeBatchedNum`.
     pub batched: std::sync::atomic::AtomicU64,
     /// Go `storeBatchedFallbackNum`.
     pub fallback: std::sync::atomic::AtomicU64,
+    has_unconsumed_runtime_stats: std::sync::atomic::AtomicBool,
+    unconsumed_runtime_stats: tidb_goruntime::sync::Mutex<Vec<ResponseRuntimeStats>>,
+}
+
+impl std::fmt::Debug for StoreBatchCounts {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StoreBatchCounts")
+            .field("batched", &self.batched)
+            .field("fallback", &self.fallback)
+            .field(
+                "has_unconsumed_runtime_stats",
+                &self.has_unconsumed_runtime_stats,
+            )
+            .finish()
+    }
+}
+
+impl StoreBatchCounts {
+    /// Go `copIteratorRuntimeStats.append` for execution details without an
+    /// emitted subset (such as store-batched merge acknowledgements).
+    pub fn push_unconsumed_runtime_stats(&self, stats: ResponseRuntimeStats) {
+        self.unconsumed_runtime_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(stats);
+        self.has_unconsumed_runtime_stats
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Go `copIterator.CollectUnconsumedCopRuntimeStats`: drains any retained
+    /// execution details without acquiring a lock on the common empty path.
+    #[must_use]
+    pub fn take_unconsumed_runtime_stats(&self) -> Vec<ResponseRuntimeStats> {
+        if !self
+            .has_unconsumed_runtime_stats
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Vec::new();
+        }
+        std::mem::take(
+            &mut *self
+                .unconsumed_runtime_stats
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
 }

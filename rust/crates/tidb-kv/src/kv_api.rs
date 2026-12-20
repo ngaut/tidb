@@ -517,6 +517,15 @@ pub trait Response {
         None
     }
 
+    /// Go `copr.HasUnconsumedCopRuntimeStats.CollectUnconsumedCopRuntimeStats`:
+    /// execution details retained by the iterator without an emitted subset
+    /// (such as store-batch child merge acknowledgements).
+    #[must_use]
+    fn collect_unconsumed_cop_runtime_stats(&self) -> Vec<crate::ResponseRuntimeStats> {
+        self.store_batch_counts()
+            .map_or_else(Vec::new, |counts| counts.take_unconsumed_runtime_stats())
+    }
+
     /// Go `ExecutorWithRetry.ReportsExecutionSummariesDirectly`, the
     /// `mppReportsDirectly` an MPP select result reads: whether the current
     /// coordinator reports TiFlash execution summaries through
@@ -554,6 +563,10 @@ impl<R: Response + ?Sized> Response for Box<R> {
 
     fn store_batch_counts(&self) -> Option<Arc<crate::StoreBatchCounts>> {
         (**self).store_batch_counts()
+    }
+
+    fn collect_unconsumed_cop_runtime_stats(&self) -> Vec<crate::ResponseRuntimeStats> {
+        (**self).collect_unconsumed_cop_runtime_stats()
     }
 
     fn reports_execution_summaries_directly(&self) -> Option<bool> {

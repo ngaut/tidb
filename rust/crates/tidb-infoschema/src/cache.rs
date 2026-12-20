@@ -69,6 +69,17 @@ impl InfoCache {
             item.infoschema.clone()
         })
     }
+    /// Newest retained image satisfying `pred` (e.g. sharing live V2 `Data`).
+    pub fn get_latest_matching(
+        &self,
+        mut pred: impl FnMut(&SessionExtendedInfoSchema) -> bool,
+    ) -> Option<Arc<SessionExtendedInfoSchema>> {
+        self.cache
+            .iter()
+            .rev()
+            .find(|item| pred(&item.infoschema))
+            .map(|item| item.infoschema.clone())
+    }
     /// Go `InfoCache.GetByVersion`.
     pub fn get_by_version(&self, version: i64) -> Option<Arc<SessionExtendedInfoSchema>> {
         INFOCACHE_GET_VERSION.inc();

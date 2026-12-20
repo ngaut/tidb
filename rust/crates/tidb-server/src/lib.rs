@@ -462,6 +462,7 @@ fn install_server_boot_gauges() {
     let start_seconds = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
+    tidb_metrics::server::PROCESS_START_TIME_SECONDS.set(start_seconds as f64);
     tidb_metrics::server::SERVER_INFO
         .with_label_values(&[
             &tidb_mysql::runtime_versions().server_version,

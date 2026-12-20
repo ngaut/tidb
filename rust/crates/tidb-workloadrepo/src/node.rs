@@ -154,12 +154,16 @@ impl crate::SessionPool for WorkloadRepositorySessionPool {
                 close: tidb_session::domain::session_api::ConnectionClose::default(),
             })
             .map_err(|error| error.message)?;
-        Ok(Box::new(WorkloadRepositorySession { session }))
+        Ok(Box::new(WorkloadRepositorySession {
+            domain: factory,
+            session,
+        }))
     }
 }
 
 /// One system session the repository runs its SQL on.
 pub struct WorkloadRepositorySession {
+    domain: Arc<Domain>,
     session: Session,
 }
 
@@ -232,11 +236,7 @@ impl crate::RepositorySession for WorkloadRepositorySession {
     }
 
     fn schema_exists(&self, schema: &str) -> bool {
-        self.session
-            .shared_catalog()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .schema_exists(schema)
+        self.domain.catalog.get_latest().schema_exists(schema)
     }
 
     fn table_info(
@@ -244,8 +244,7 @@ impl crate::RepositorySession for WorkloadRepositorySession {
         schema: &str,
         table: &str,
     ) -> Result<crate::TableInfo, String> {
-        let catalog = self.session.shared_catalog();
-        let catalog = catalog.lock().unwrap_or_else(|error| error.into_inner());
+        let catalog = self.domain.catalog.get_latest();
         let entry = catalog
             .table_in(schema, table)
             .ok_or_else(|| format!("table `{schema}`.`{table}` does not exist"))?;

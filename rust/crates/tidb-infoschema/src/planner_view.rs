@@ -318,16 +318,39 @@ struct LazyEntry {
     cache_key: Option<infoschema_v2::TableCacheKey>,
 }
 
+#[derive(Debug, Default)]
+struct LazyPlannerEntries {
+    entries: infoschema_v2::BorrowCache<LazyEntry>,
+    /// How many tables `entries` has converted.
+    converted: std::sync::atomic::AtomicUsize,
+}
+
 #[derive(Debug)]
 pub(crate) struct LazyPlannerSchema {
     source: infoschema_v2::InfoSchemaV2,
-    entries: infoschema_v2::BorrowCache<LazyEntry>,
-    /// How many tables `entries` has converted.
-    pub(crate) converted: std::sync::atomic::AtomicUsize,
+    shared: Arc<LazyPlannerEntries>,
 }
 impl LazyPlannerSchema {
     fn new(source: infoschema_v2::InfoSchemaV2) -> Self {
-        Self { source, entries: Default::default(), converted: Default::default() }
+        Self {
+            source,
+            shared: Arc::default(),
+        }
+    }
+    pub(crate) fn with_schema_ts(&self, ts: u64) -> Self {
+        let mut source = self.source.clone();
+        source.ts = ts;
+        Self {
+            source,
+            shared: Arc::clone(&self.shared),
+        }
+    }
+    pub(crate) fn converted_count(&self) -> usize {
+        self.shared.converted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(test)]
+    pub(crate) fn set_converted_for_test(&self, count: usize) {
+        self.shared.converted.store(count, std::sync::atomic::Ordering::Relaxed);
     }
     fn get_by_strs(
         &self,
@@ -335,7 +358,7 @@ impl LazyPlannerSchema {
         table: &str,
     ) -> Result<Option<&LazySource>, cluster_catalog::ClusterCatalogError> {
         self.source.keep_alive();
-        if let Some((_, entry)) = self.entries.get_by_strs(database, table) {
+        if let Some((_, entry)) = self.shared.entries.get_by_strs(database, table) {
             // Go plans each statement with `TableByName`, which reads the V2
             // table cache: the converted table is reused while the cache
             // holds it (the lookup marks it, as Go's does), and a table the
@@ -389,9 +412,9 @@ impl LazyPlannerSchema {
                 LazySource::Sequence(sequence.name.clone(), sequence.id)
             }
         };
-        self.converted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.shared.converted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let key = CatalogTableKey { database: database.to_owned(), table: table.to_owned() };
-        let (_, entry) = self.entries.insert(key, LazyEntry { source: value, cache_key });
+        let (_, entry) = self.shared.entries.insert(key, LazyEntry { source: value, cache_key });
         Ok(Some(&entry.source))
     }
     fn get(
@@ -402,6 +425,20 @@ impl LazyPlannerSchema {
     }
 }
 impl PlannerSchemaView {
+    /// Rebinds any embedded V2 lazy readers to `ts` while sharing the already
+    /// converted `PlannerSchemaImage` and stored-table conversion cache.
+    pub(crate) fn with_schema_ts(&self, ts: u64) -> Arc<Self> {
+        let shared_lazy = arc_swap::ArcSwapOption::default();
+        if let Some(view) = self.shared_lazy.load_full() {
+            shared_lazy.store(Some(view.with_schema_ts(ts)));
+        }
+        Arc::new(Self {
+            image: Arc::clone(&self.image),
+            lazy: self.lazy.as_ref().map(|lazy| lazy.with_schema_ts(ts)),
+            shared_lazy,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn shares_image_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.image, &other.image)
@@ -711,7 +748,7 @@ impl SessionExtendedInfoSchema {
             return Arc::clone(shared);
         };
         if let Some(view) = shared.shared_lazy.load_full() {
-            let converted = view.lazy.as_ref().map_or(0, |lazy| lazy.converted.load(std::sync::atomic::Ordering::Relaxed));
+            let converted = view.lazy.as_ref().map_or(0, LazyPlannerSchema::converted_count);
             if converted < SHARED_LAZY_TABLES {
                 return view;
             }

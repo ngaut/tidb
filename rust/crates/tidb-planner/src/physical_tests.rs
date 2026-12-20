@@ -1136,6 +1136,24 @@ fn index_merge_resolve_indices_binds_virtual_columns_with_and_without_table_plan
             panic!("generated expression must remain a column");
         };
         assert_eq!(dependency.index, 1, "must use the reader output position");
+        // FinalTableReader reads the reader's own schema when evaluating virtual
+        // columns, so its virtual_expr must also be bound when table_plan is set.
+        let reader_generated = reader
+            .base
+            .base
+            .schema()
+            .unwrap()
+            .columns
+            .iter()
+            .find(|col| col.unique_id == 12)
+            .unwrap();
+        let Expression::Column(reader_dep) = reader_generated.virtual_expr.as_deref().unwrap() else {
+            panic!("reader generated expression must remain a column");
+        };
+        assert_eq!(
+            reader_dep.index, 1,
+            "reader schema virtual_expr must also bind to the reader output position"
+        );
     }
 }
 
