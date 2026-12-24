@@ -1,0 +1,98 @@
+{
+  "go_master_repo": "https://github.com/pingcap/tidb",
+  "go_master_sha": "86e528b330bf0df5a8f9fcc2f7099b992f5ee022",
+  "file_count": 13,
+  "files": [
+    {
+      "rel_path": "core/casetest/cbotest/testdata/clustered_index_in.json",
+      "go_path": "pkg/planner/core/casetest/cbotest/testdata/clustered_index_in.json",
+      "status": "ADDED",
+      "size": 2092,
+      "sha256": "b23b6c4ee8f062a120299379b1d86f9981ea1c8146a6bdb555d6a49b406db880"
+    },
+    {
+      "rel_path": "core/casetest/cbotest/testdata/clustered_index_out.json",
+      "go_path": "pkg/planner/core/casetest/cbotest/testdata/clustered_index_out.json",
+      "status": "ADDED",
+      "size": 8282,
+      "sha256": "f555c25dc7ad6230c73aa273bebc2df297daf9caf6b8dec22f75452de5d9e21d"
+    },
+    {
+      "rel_path": "core/casetest/cbotest/testdata/stats.zip",
+      "go_path": "pkg/planner/core/casetest/cbotest/testdata/stats.zip",
+      "status": "MODIFIED",
+      "size": 1535451,
+      "sha256": "d2c924be2ae21b523fc8076e785f0251e160d409b3ec860208a4354929ba8b29"
+    },
+    {
+      "rel_path": "core/casetest/enforcempp/testdata/enforce_mpp_suite_out.json",
+      "go_path": "pkg/planner/core/casetest/enforcempp/testdata/enforce_mpp_suite_out.json",
+      "status": "MODIFIED",
+      "size": 173924,
+      "sha256": "64a16adb9027729498ea5408a6619605a91137948f6968e240381a51e1435e07"
+    },
+    {
+      "rel_path": "core/casetest/enforcempp/testdata/enforce_mpp_suite_xut.json",
+      "go_path": "pkg/planner/core/casetest/enforcempp/testdata/enforce_mpp_suite_xut.json",
+      "status": "MODIFIED",
+      "size": 164790,
+      "sha256": "17cc54928dbb2665dc493434e992a5e24d050fe9c27d07bec7cd9fb1cb5a52c9"
+    },
+    {
+      "rel_path": "core/casetest/physicalplantest/testdata/cascades_template_out.json",
+      "go_path": "pkg/planner/core/casetest/physicalplantest/testdata/cascades_template_out.json",
+      "status": "MODIFIED",
+      "size": 13607,
+      "sha256": "818e5972ef0a4294855a526a7bcc2d6047291be995fb2edaf02437b54a1d6461"
+    },
+    {
+      "rel_path": "core/casetest/rule/testdata/stats.zip",
+      "go_path": "pkg/planner/core/casetest/rule/testdata/stats.zip",
+      "status": "ADDED",
+      "size": 62408,
+      "sha256": "9ec179b1d2af94c2a4b246974c9a1986c224aeab83d15dd97585e1b3acc48661"
+    },
+    {
+      "rel_path": "core/casetest/testdata/plan_normalized_suite_in.json",
+      "go_path": "pkg/planner/core/casetest/testdata/plan_normalized_suite_in.json",
+      "status": "MODIFIED",
+      "size": 7105,
+      "sha256": "19c5f678feb39e28a8833bafcb5f364f54904bf78c5c9e3f59df7b8551c04b3e"
+    },
+    {
+      "rel_path": "core/casetest/testdata/plan_normalized_suite_out.json",
+      "go_path": "pkg/planner/core/casetest/testdata/plan_normalized_suite_out.json",
+      "status": "MODIFIED",
+      "size": 37349,
+      "sha256": "07726c6c1422eb3a590c2a8d5d896295d29f2f2f1a29918480bc8d34489bdb18"
+    },
+    {
+      "rel_path": "core/casetest/tpch/testdata/tpch_suite_out.json",
+      "go_path": "pkg/planner/core/casetest/tpch/testdata/tpch_suite_out.json",
+      "status": "MODIFIED",
+      "size": 324170,
+      "sha256": "7ffb4fdbcb0f84faf7135c5cff4b9f67d14d1e79ff255a2dfbe4a5ca63fd590b"
+    },
+    {
+      "rel_path": "core/testdata/explain_analyze_ru_suite_in.json",
+      "go_path": "pkg/planner/core/testdata/explain_analyze_ru_suite_in.json",
+      "status": "ADDED",
+      "size": 243,
+      "sha256": "d2a265dab93e9eb69d5d283e82309ef99f0adb6f38d82739d69076aeb6fad0a2"
+    },
+    {
+      "rel_path": "core/testdata/explain_analyze_ru_suite_out.json",
+      "go_path": "pkg/planner/core/testdata/explain_analyze_ru_suite_out.json",
+      "status": "ADDED",
+      "size": 1179,
+      "sha256": "171f45b1c1fef595cd253002787f41a522a674edfe304e7cdbb9354875319f8e"
+    },
+    {
+      "rel_path": "core/testdata/runtime_filter_generator_suite_out.json",
+      "go_path": "pkg/planner/core/testdata/runtime_filter_generator_suite_out.json",
+      "status": "MODIFIED",
+      "size": 11892,
+      "sha256": "9c138f68cb10eae1ad5c2486aea36ab5b89d5923dce94191348a151869d7b453"
+    }
+  ]
+}
