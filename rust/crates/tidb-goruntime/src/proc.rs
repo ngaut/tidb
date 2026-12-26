@@ -4200,14 +4200,17 @@ mod tests {
     #[test]
     fn pooled_stacks_unused_for_a_period_are_unmapped() {
         const SIZE: usize = STACK + 7 * 4096;
-        spawn(STACK, || burst(SIZE, 2 * STACK_CACHE_MAX)).unwrap().join().unwrap();
+        // The goroutine that runs a burst ends last, and its worker caches its stack when `join` may
+        // have returned already. The `+ 1` leaves room in the cache, or it would move a batch to the
+        // pool while this test looks at it.
+        spawn(STACK, || burst(SIZE, 2 * STACK_CACHE_MAX + 1)).unwrap().join().unwrap();
         let pooled = pooled_stacks(SIZE);
         assert!(pooled >= STACK_CACHE_MAX);
         // The first trim after they arrived starts their period...
         trim_stack_pool();
         assert_eq!(pooled_stacks(SIZE), pooled);
         // ...a burst within it uses some, which stay...
-        spawn(STACK, || burst(SIZE, STACK_CACHE_MAX + STACK_POOL_BATCH)).unwrap().join().unwrap();
+        spawn(STACK, || burst(SIZE, STACK_CACHE_MAX + STACK_POOL_BATCH + 1)).unwrap().join().unwrap();
         trim_stack_pool();
         let kept = pooled_stacks(SIZE);
         assert!(kept > 0 && kept <= pooled, "{kept} of {pooled} pooled stacks kept after a smaller burst");
