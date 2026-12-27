@@ -2414,6 +2414,9 @@ pub(crate) fn full_update_reader_builder(
 /// over `buildKvRangesForIndexJoin`.
 struct DataReaderBuilder {
     plan: PhysicalPlan,
+    /// Inner readers are built per task, but their buffered rows belong to
+    /// the statement. A later task can run while UPDATE stages earlier rows.
+    union_source: Option<Box<UnionScanSource>>,
     /// Go `innerCtx.rowTypes`.
     ret_types: Vec<FieldType>,
     ctx: crate::StmtContext,
@@ -2458,11 +2461,23 @@ impl DataReaderBuilder {
         state: &BuildState,
     ) -> Result<Option<Self>, DriverError> {
         let mut leaf = inner;
+        let mut union_source = None;
         loop {
             leaf = match leaf {
+                PhysicalPlan::UnionScan(scan) => {
+                    let child = only_child(leaf)?;
+                    let reader = match child {
+                        PhysicalPlan::Selection(_) => only_child(child)?,
+                        other => other,
+                    };
+                    let Some(source) = union_scan_source(leaf, scan, reader, catalog, ctx)? else {
+                        return Ok(None);
+                    };
+                    union_source = Some(Box::new(source));
+                    child
+                }
                 PhysicalPlan::Selection(_)
                 | PhysicalPlan::Projection(_)
-                | PhysicalPlan::UnionScan(_)
                 | PhysicalPlan::HashAgg(_)
                 | PhysicalPlan::StreamAgg(_) => only_child(leaf)?,
                 PhysicalPlan::HashJoin(_) => match index_join_lookup_child_idx(leaf, &join.inner_join_keys) {
@@ -2515,6 +2530,7 @@ impl DataReaderBuilder {
             partitioned,
             global_index,
             plan: inner.clone(),
+            union_source,
             ret_types: meta(ctx, inner, plan_schema(inner)?).ret_field_types().to_vec(),
             ctx: ctx.clone(),
             is: catalog.clone(),
@@ -2596,8 +2612,10 @@ impl DataReaderBuilder {
                 ) {
                     return self.build_internal(child_plan, probes);
                 }
-                let source = union_scan_source(plan, union_scan, reader_plan, &self.is, &self.ctx)
-                    .map_err(driver)?
+                let source = self
+                    .union_source
+                    .as_deref()
+                    .cloned()
                     .ok_or_else(|| crate::ExecError::internal(format!("unexpected operator {} under UnionScan", reader_plan.tp())))?;
                 let mut child = self.build_internal(child_plan, probes)?;
                 // Go `buildUnionScanFromReader`: when partition pruning turns the
@@ -7726,6 +7744,7 @@ fn build_mem_index_lookup_reader(
 
 /// The reader a `UnionScanExec` merges with the transaction's buffered rows:
 /// Go `buildUnionScanFromReader`'s `reader.(type)` arms.
+#[derive(Clone)]
 struct UnionScanReader {
     /// The table the reader scans (a dynamic partition read names the
     /// partitioned table; its rows carry `_tidb_tid`).
@@ -7928,6 +7947,7 @@ fn validate_cached_table_schema(schema: &tidb_expr::schema::Schema) -> Result<()
 /// offsets, the statement's buffer, and the buffer over the snapshot Go's
 /// `getSnapIter` unions under it (temporary table data or the table's
 /// cache).
+#[derive(Clone)]
 struct UnionScanSource {
     reader: UnionScanReader,
     table: Arc<tidb_table::tables::TableCommon>,
