@@ -343,7 +343,14 @@ impl Task {
         let worker_counts = tidb_jemalloc::exchange_thread_counts(task.running.allocation_counts.get());
         #[cfg(feature = "lock-count")]
         let worker_locks = crate::golock::count::exchange_thread_locks(task.running.lock_count.get());
+        let hooks = config::worker_config();
+        if let Some(before) = hooks.before_run {
+            before();
+        }
         let resumed = task.coroutine.resume(());
+        if let Some(after) = hooks.after_run {
+            after();
+        }
         #[cfg(feature = "lock-count")]
         task.running.lock_count.set(crate::golock::count::exchange_thread_locks(worker_locks));
         #[cfg(feature = "count-allocations")]
@@ -578,6 +585,9 @@ fn suspend_running(running: *const Running) {
     #[cfg(debug_assertions)]
     assert_no_runtime_guard_held();
     debug_assert!(!running.is_null());
+    if let Some(check) = config::worker_config().on_suspend {
+        check();
+    }
     // The runtimes it entered stay entered (see `Running::entered`).
     // SAFETY: a goroutine is running on this thread, so its yielder is live.
     unsafe { (*(*running).yielder.get()).suspend(()) };
@@ -1095,6 +1105,7 @@ mod config;
 mod netpoll;
 mod timer_heap;
 
+pub use config::{configure_workers, AlreadyConfigured, BlockedWorker, WorkerConfig};
 pub use netpoll::{Fd, TcpStream};
 
 /// One caller's wait for a name's addresses.
@@ -1460,15 +1471,19 @@ struct Unstarted {
 /// `runnext` for ~3 us; a goroutine here cannot move once it runs, so the
 /// window is longer: a short statement's helpers start on its worker within
 /// it, and only work that queues behind a busy worker moves.
+/// [`WorkerConfig::steal_after`] and `TIDB_GOROUTINE_STEAL_US` set another.
 const STEAL_AFTER_NS: u64 = 100_000;
 
-/// [`STEAL_AFTER_NS`], raised by tests that check where a helper runs (an
-/// OS scheduling delay of the caller's thread would otherwise let an idle
-/// worker take it, as designed).
-static STEAL_AFTER: AtomicU64 = AtomicU64::new(STEAL_AFTER_NS);
+/// [`steal_after_ns`] for tests that check where a helper runs (an OS
+/// scheduling delay of the caller's thread would otherwise let an idle
+/// worker take it, as designed); zero leaves the configured time.
+static STEAL_AFTER: AtomicU64 = AtomicU64::new(0);
 
 fn steal_after_ns() -> u64 {
-    STEAL_AFTER.load(Ordering::Relaxed)
+    match STEAL_AFTER.load(Ordering::Relaxed) {
+        0 => config::tunables().steal_after_ns,
+        pinned => pinned,
+    }
 }
 
 /// What sysmon reads of a worker thread.
@@ -2004,11 +2019,14 @@ impl Shared {
                 .is_some_and(|front| now.saturating_sub(front.queued_at) >= wait_ns)
     }
 
-    /// Go `wakep`: an unstarted goroutine or I/O task waited [`STEAL_AFTER_NS`], so
-    /// one idle worker is woken to take it (at most once per window).
+    /// Go `wakep`: an unstarted goroutine waited [`steal_after_ns`], or an I/O
+    /// task [`STEAL_AFTER_NS`], so one idle worker is woken to take it (at most
+    /// once per window, the shorter of the two).
     fn wake_thief(&self, now: u64) {
-        if now.saturating_sub(self.thief_woken_at.load(Ordering::Relaxed)) < STEAL_AFTER_NS
-            || !self.starving(now, steal_after_ns())
+        let steal_after = steal_after_ns();
+        let window = steal_after.min(STEAL_AFTER_NS);
+        if now.saturating_sub(self.thief_woken_at.load(Ordering::Relaxed)) < window
+            || !self.starving(now, steal_after)
         {
             return;
         }
@@ -2958,6 +2976,7 @@ fn workers() -> &'static Workers {
     static WORKERS: OnceLock<Workers> = OnceLock::new();
     WORKERS.get_or_init(|| {
         WORKERS_CREATED.store(true, Ordering::Release);
+        let config = config::worker_config();
         let shared = (0..gomaxprocs())
             .map(|index| {
                 let shared = Arc::new(Shared {
@@ -2986,9 +3005,18 @@ fn workers() -> &'static Workers {
                     netpoll: AtomicBool::new(false),
                 });
                 let worker = Arc::clone(&shared);
-                std::thread::Builder::new()
-                    .name(format!("goroutine-worker-{index}"))
-                    .spawn(move || run_worker(worker))
+                let name = config.thread_name.as_deref().unwrap_or("goroutine-worker");
+                let mut thread = std::thread::Builder::new().name(format!("{name}-{index}"));
+                if let Some(size) = config.stack_size {
+                    thread = thread.stack_size(size);
+                }
+                thread
+                    .spawn(move || {
+                        if let Some(start) = &config.on_thread_start {
+                            start();
+                        }
+                        run_worker(worker);
+                    })
                     .expect("goroutine worker thread");
                 shared
             })
@@ -3117,7 +3145,7 @@ impl ThreadCpu {
 /// step and the goroutine time slice, `forcePreemptNS`).
 const SYSMON_PERIOD: std::time::Duration = std::time::Duration::from_millis(10);
 /// A worker blocked in the OS this long with goroutines waiting to run is
-/// reported.
+/// reported ([`WorkerConfig::blocked_after`] sets another time).
 const BLOCKED_REPORT: std::time::Duration = std::time::Duration::from_secs(1);
 /// In debug builds (tests), a worker blocked this long aborts the process:
 /// a deadlock fails at once with its location instead of at the test
@@ -3163,6 +3191,7 @@ fn sysmon(workers: &[Arc<Shared>]) {
         blocked: std::time::Duration,
         reported: bool,
     }
+    let blocked_after = config::worker_config().blocked_after.unwrap_or(BLOCKED_REPORT);
     let mut seen: Vec<Seen> = workers
         .iter()
         .map(|_| Seen { tick: 0, cpu: None, spun: 0, at: std::time::Instant::now(), blocked: std::time::Duration::ZERO, reported: false })
@@ -3231,7 +3260,7 @@ fn sysmon(workers: &[Arc<Shared>]) {
                 seen.blocked = std::time::Duration::ZERO;
                 seen.reported = false;
             }
-            if seen.blocked >= BLOCKED_REPORT && !seen.reported {
+            if seen.blocked >= blocked_after && !seen.reported {
                 seen.reported = true;
                 report_blocked(index, shared, seen.blocked);
             }
@@ -3268,7 +3297,12 @@ fn report_blocked(index: usize, shared: &Shared, blocked: std::time::Duration) {
     BLOCKED_REPORTS.fetch_add(1, Ordering::Relaxed);
     let at = shared.running_at.load(Ordering::Relaxed);
     // SAFETY: only ever a `&'static Location` or null.
-    let at = unsafe { at.as_ref() }.map_or_else(|| "?".to_owned(), ToString::to_string);
+    let started_at = unsafe { at.as_ref() };
+    if let Some(report) = config::worker_config().on_blocked {
+        report(&BlockedWorker { worker: index, blocked, started_at });
+        return;
+    }
+    let at = started_at.map_or_else(|| "?".to_owned(), ToString::to_string);
     eprintln!(
         "goroutine-sysmon: goroutine-worker-{index} has been blocked in the OS for {blocked:?} with goroutines \
          waiting to run; the blocking goroutine was started at {at} (a thread-blocking wait on a goroutine; \
