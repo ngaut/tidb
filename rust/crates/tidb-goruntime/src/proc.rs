@@ -1378,6 +1378,7 @@ where
 }
 
 /// One worker's state that spawners on other threads reach.
+#[cfg_attr(test, derive(Default))]
 struct Shared {
     /// The worker's position among [`Workers::shared`].
     index: usize,
@@ -2033,6 +2034,7 @@ impl Shared {
 
 /// A worker's run queues (Go `p.runq`, one per [`Priority`] class, and
 /// `p.runnext`). Owner-only.
+#[cfg_attr(test, derive(Default))]
 struct LocalSched {
     queues: UnsafeCell<[VecDeque<Arc<G>>; CLASSES]>,
     /// Go `runnext`: the goroutine the running one woke runs next (a
@@ -3481,6 +3483,9 @@ where
     };
     push_local(job, stack_bytes, Location::caller())
 }
+
+#[cfg(test)]
+mod dst;
 
 #[cfg(test)]
 mod tests {
